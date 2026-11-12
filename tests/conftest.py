@@ -16,4 +16,4 @@ def boxes():
 
 @pytest.fixture
 def scene_frame(intrinsics, boxes):
-    return render_depth(intrinsics, cam_height=1.0, boxes=boxes)
+    return render_depth(intrinsics, cam_height=1.0, objects=boxes)
