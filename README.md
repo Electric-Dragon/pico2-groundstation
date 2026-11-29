@@ -11,7 +11,7 @@ A separate package, `polytope3d`, turns a depth image into obstacle polytopes
 (`main.py --obstacles`).
 
 ```
-Pico 2 W ──UDP chunks──▶ receiver ─▶ assembler ─▶ StereoPair ─▶ rectify ─▶ depth (sgbm | census-sgm | elas)
+Pico 2 W ──UDP chunks──▶ receiver ─▶ assembler ─▶ StereoPair ─▶ rectify ─▶ depth (sgbm | census-sgm | elas | hitnet | crestereo)
                                                       │                                   │ --obstacles
                                                       │                     obstacles ─▶ polytope3d ─▶ polytopes
                                                       └─▶ calibrate capture ─▶ data/calib/*.png
@@ -33,6 +33,8 @@ modules/
     sgbm.py        OpenCV StereoSGBM (default)
     census_sgm.py  census cost + semi-global matching (numpy)
     elas.py        ELAS: support points + triangulated prior (numpy port of libelas)
+    learned.py     HITNet and CREStereo (pretrained ONNX models, onnxruntime)
+    models.py      downloads their models to data/models/
     common.py      shared cost-volume helpers (WTA, left/right check, speckles)
     wls.py         optional edge-aware WLS post-filter, wraps any matcher (--wls)
     cli.py         live viewer, also behind main.py
@@ -99,7 +101,7 @@ Every setting has a default in `modules/config.py` and can be overridden with a
 | `GCS_MAX_MISSING_PCT` | `5` | still use a frame that lost up to this % of its rows (0 = complete only) |
 | `GCS_PATTERN` | `8x5` | calibration board inner corners |
 | `GCS_SQUARE_MM` | unset | measured board square size |
-| `GCS_DEPTH_ALGO` | `sgbm` | stereo matcher: `sgbm`, `census-sgm` or `elas` |
+| `GCS_DEPTH_ALGO` | `sgbm` | stereo matcher: `sgbm`, `census-sgm`, `elas`, `hitnet` or `crestereo` |
 | `GCS_NUM_DISPARITIES` | `64` | disparity search range in px |
 | `GCS_WLS` | `false` | WLS post-filter on the disparity (`--wls`) |
 
@@ -163,6 +165,11 @@ uv run main.py                          # same as: uv run python -m modules.dept
 uv run main.py --algo census-sgm
 uv run main.py --algo elas --num-disparities 48
 
+# learned matchers: download their models once (~50 s; 3 MB + 22 MB kept in data/models/)
+uv run python -m modules.depth.models
+uv run main.py --algo hitnet
+uv run main.py --algo crestereo
+
 # once on a saved pair, e.g. a calibration capture (rectified with data/calib.npz,
 # or pass --rectified); writes data/disparity.png
 uv run main.py --algo elas --images data/calib/0000_L.png data/calib/0000_R.png
@@ -176,9 +183,11 @@ uv run main.py --wls --wls-fill         # also fill holes (guesses; off by defau
 |---|---|---|
 | `sgbm` | ~10 ms | OpenCV; the most robust on low-contrast images |
 | `census-sgm` | ~250 ms | numpy; census cost tolerates gain/exposure differences between the cameras |
+| `hitnet` | ~140 ms (CPU) | learned (HITNet, ETH3D model, grayscale input); dense and smooth, needs `modules.depth.models` |
+| `crestereo` | ~155 ms (CoreML) | learned (CREStereo, 2 iterations); the most accurate on the calibration board, ~600 ms on the CPU (e.g. Docker) |
 | `elas` | ~140 ms | numpy; fills low-texture areas from a planar prior, then libelas's gap interpolation and adaptive mean filter. Cleanest with `--wls` |
 
-All three return float32 disparity in pixels with NaN for no match.
+All of them return float32 disparity in pixels with NaN for no match.
 `modules.depth.depth_mm(disp, rect.focal_px, rect.baseline_mm)` turns that into
 distance, and `cv2.reprojectImageTo3D(disp, rect.Q)` into a point cloud.
 `--wls` (`modules/depth/wls.py`) wraps the matcher in a weighted-least-squares
@@ -187,6 +196,17 @@ pixels carry no weight so it works on every matcher. About +2 ms. `--wls-lambda`
 (default 8000) sets the smoothing strength, `--wls-sigma` (default 1.5) the image
 intensity step treated as an edge the disparity may jump across. Holes stay NaN
 unless `--wls-fill`. It needs `cv2.ximgproc`, hence `opencv-contrib-python`.
+`hitnet` and `crestereo` (`modules/depth/learned.py`) run pretrained networks
+from [PINTO_model_zoo](https://github.com/PINTO0309/PINTO_model_zoo) (Apache-2.0)
+with onnxruntime, at the HM01B0's 240×320 (other frame sizes are resized to it).
+They give a disparity for every pixel, filling blank walls and the left strip from
+what scenes usually look like, and can see closer than `--num-disparities` (which
+only sets their colour scale). `GCS_NN_LR_CHECK=true` runs the model again on the
+mirrored pair and blanks pixels where the two disagree: about 30% of the board
+calibration images went blank, the large errors halved, and it takes twice as long.
+`GCS_ONNX_PROVIDER` picks `cpu` or `coreml`; the default is the faster of the two
+for each model.
+
 New algorithms go in `modules/depth/<name>.py` as a `StereoMatcher` subclass,
 registered in `ALGORITHMS` in `modules/depth/__init__.py`.
 

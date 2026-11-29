@@ -64,7 +64,7 @@ ALPHA: float = _get("GCS_ALPHA", 0.0, float)
 FIX_K3: bool = _get("GCS_FIX_K3", False, _bool)  # hold distortion k3 at 0 in `calibrate solve`
 
 ## ---- depth (stereo matching) ----
-DEPTH_ALGO: str = _get("GCS_DEPTH_ALGO", "sgbm")  # sgbm | census-sgm | elas
+DEPTH_ALGO: str = _get("GCS_DEPTH_ALGO", "sgbm")  # sgbm | census-sgm | elas | hitnet | crestereo
 NUM_DISPARITIES: int = _get("GCS_NUM_DISPARITIES", 64, _int)  # search range 0..N-1 px
 SGBM_BLOCK_SIZE: int = _get("GCS_SGBM_BLOCK_SIZE", 5, _int)
 CENSUS_WINDOW: str = _get("GCS_CENSUS_WINDOW", "9x7")
@@ -76,6 +76,13 @@ WLS: bool = _get("GCS_WLS", False, _bool)
 WLS_LAMBDA: float = _get("GCS_WLS_LAMBDA", 8000.0, float)  # smoothing strength
 WLS_SIGMA: float = _get("GCS_WLS_SIGMA", 1.5, float)  # image edge sensitivity
 WLS_FILL: bool = _get("GCS_WLS_FILL", False, _bool)  # also fill holes (guesses)
+## learned matchers (modules/depth/learned.py); `python -m modules.depth.models` downloads these
+HITNET_MODEL: Path = _get("GCS_HITNET_MODEL", DATA_DIR / "models" / "hitnet_eth3d_240x320.onnx", Path)
+CRESTEREO_MODEL: Path = _get(
+    "GCS_CRESTEREO_MODEL", DATA_DIR / "models" / "crestereo_iter2_240x320.onnx", Path
+)
+ONNX_PROVIDER: str = _get("GCS_ONNX_PROVIDER", "")  # cpu | coreml; empty = the faster per model
+NN_LR_CHECK: bool = _get("GCS_NN_LR_CHECK", False, _bool)  # blank left/right mismatches (2x time)
 
 if CAM_LEFT == CAM_RIGHT:
     raise SystemExit(f"GCS_CAM_LEFT and GCS_CAM_RIGHT are both {CAM_LEFT}")

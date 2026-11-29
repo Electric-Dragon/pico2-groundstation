@@ -4,6 +4,8 @@ Each algorithm lives in its own module and implements StereoMatcher:
   sgbm        OpenCV StereoSGBM (default)
   census-sgm  census-transform cost with semi-global matching, in numpy
   elas        ELAS (Geiger et al. 2010), a numpy port of libelas's main steps
+  hitnet      HITNet (learned, onnxruntime; models via `python -m modules.depth.models`)
+  crestereo   CREStereo (learned, onnxruntime; same)
 
   matcher = depth.create("elas")          # or create() for GCS_DEPTH_ALGO
   disp = matcher.compute(left, right)     # float32 pixels, NaN = no match
@@ -24,6 +26,8 @@ ALGORITHMS: dict[str, tuple[str, str]] = {
     "sgbm": ("sgbm", "SGBM"),
     "census-sgm": ("census_sgm", "CensusSGM"),
     "elas": ("elas", "ELAS"),
+    "hitnet": ("learned", "HITNet"),
+    "crestereo": ("learned", "CREStereo"),
 }
 
 __all__ = ["ALGORITHMS", "StereoMatcher", "create", "depth_mm"]

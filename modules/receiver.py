@@ -154,7 +154,10 @@ def main() -> None:
                     if args.show:
                         view = np.hstack([pair.left.image, pair.right.image])
                         label = f"{fps:.1f} fps"
-                        cv.putText(view, label, (8, 22), cv.FONT_HERSHEY_SIMPLEX, 0.6, 0, 3, cv.LINE_AA)
+                        for dx in (-1, 0, 1):  # thin outline: a thick one drifts right
+                            for dy in (-1, 0, 1):
+                                cv.putText(view, label, (8 + dx, 22 + dy), cv.FONT_HERSHEY_SIMPLEX,
+                                           0.6, 0, 1, cv.LINE_AA)
                         cv.putText(view, label, (8, 22), cv.FONT_HERSHEY_SIMPLEX, 0.6, 255, 1, cv.LINE_AA)
                         cv.imshow("left | right", view)
                 if args.show and cv.waitKey(1) & 0xFF == ord("q"):

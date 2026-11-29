@@ -288,5 +288,9 @@ def draw(view: np.ndarray, result: PipelineResult, k: Intrinsics, algo: str) -> 
 
 
 def _text(view, text, org, color):
-    cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv.LINE_AA)
+    ## Outline from 1 px offsets: a thicker stroke widens every glyph's advance in OpenCV,
+    ## so a thick black copy drifts right of the text and leaves a ghost.
+    x, y = org
+    for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)):
+        cv.putText(view, text, (x + dx, y + dy), cv.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 1, cv.LINE_AA)
     cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv.LINE_AA)
