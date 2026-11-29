@@ -11,14 +11,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.spatial import ConvexHull
 
+from polytope3d.algos import ALGORITHMS, MULTI_ALGORITHMS
 from polytope3d.metrics import containment_rate, gap_stats, total_volume
 from polytope3d.pipeline import DEFAULT_ALGORITHMS, PipelineConfig, run_pipeline
 from polytope3d.scenes import SCENES, get_scene
-from polytope3d.algos import ALGORITHMS, MULTI_ALGORITHMS
 
 SCRATCH = Path(__file__).resolve().parent.parent / "scratch"
 
 ALL_ALGOS = (*ALGORITHMS, *MULTI_ALGORITHMS)
+
 
 def draw_polytope(ax, poly, color):
     """Draw polytope edges in the (X, Z, -Y) view used for the scatter plot."""

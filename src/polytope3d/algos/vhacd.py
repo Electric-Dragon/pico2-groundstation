@@ -75,9 +75,7 @@ def _decompose(
     _, left, right = best
     return _decompose(
         left, depth + 1, max_depth, min_points, concavity_tol, improvement, voxel_size
-    ) + _decompose(
-        right, depth + 1, max_depth, min_points, concavity_tol, improvement, voxel_size
-    )
+    ) + _decompose(right, depth + 1, max_depth, min_points, concavity_tol, improvement, voxel_size)
 
 
 def fit_vhacd(
