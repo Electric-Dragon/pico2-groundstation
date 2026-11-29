@@ -108,13 +108,17 @@ def run_pipeline(frame, config=None):
     else:
         with _timed(timings, "floor"):
             try:
-                floor = fit_floor_plane(points, config.floor_threshold, config.floor_threshold_per_z2)
+                floor = fit_floor_plane(
+                    points, config.floor_threshold, config.floor_threshold_per_z2
+                )
                 above = split_by_plane(
                     points, floor, config.floor_threshold, config.floor_threshold_per_z2
                 )[0]
             except ValueError as exc:
                 floor, above = None, points
-                warnings.append(f"no floor plane ({exc}); all points treated as obstacle candidates")
+                warnings.append(
+                    f"no floor plane ({exc}); all points treated as obstacle candidates"
+                )
     counts["above_floor"] = len(above)
 
     with _timed(timings, "outliers"):

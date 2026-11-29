@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Install system libs for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+      - name: Install dependencies
+        run: uv sync --locked --dev
+      - name: Lint (polytope3d)
+        run: uv run ruff check src tests scripts
+      - name: Format check (polytope3d)
+        run: uv run ruff format --check src tests scripts
+      - name: Run tests
+        run: uv run pytest
