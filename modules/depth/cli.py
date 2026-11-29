@@ -9,7 +9,9 @@ distance at the centre cross. Headless, it logs and rewrites --snapshot every 5 
 --images runs once on a pair from disk (e.g. data/calib/0000_L.png and _R.png)
 and writes --snapshot; the pair is rectified with --calib unless --rectified.
 --obstacles also runs polytope3d on each depth image and outlines the obstacles
-on the left image (with the distance to each one's nearest point).
+on the left image (with the distance to each one's nearest point); polytopes within
+--too-close of the camera are drawn red and logged. --top-down adds a bird's-eye
+panel of the obstacles, --3d an Open3D window (both imply --obstacles).
 """
 
 import argparse
@@ -35,6 +37,13 @@ log = logging.getLogger(__name__)
 
 DEFAULT_SNAPSHOT = config.DATA_DIR / "disparity.png"
 WINDOW = "depth"
+TOP_WINDOW = "top-down"
+QUIT_KEYS = (ord("q"), 27)  # q, Esc: in any window, end the program
+
+
+def window_closed(name: str, shown: bool) -> bool:
+    """True once a window that was shown has been closed with its close button."""
+    return shown and cv.getWindowProperty(name, cv.WND_PROP_VISIBLE) < 1
 
 
 def colorize(disp: np.ndarray, num_disparities: int) -> np.ndarray:
@@ -113,29 +122,38 @@ def timed(
     return disp, (time.perf_counter() - t0) * 1000
 
 
-def find_obstacles(
-    disp: np.ndarray,
-    r: Rectification,
-    args,
-    frame_id: int = 0,
-    t_capture_us: int = 0,
-    tracker: obstacles.ObstacleTracker | None = None,
-):
-    """Run polytope3d on this frame's depth, add the safety margin and filter through the
-    tracker (live only)."""
-    frame = obstacles.to_depth_frame(disp, r, frame_id, t_capture_us, args.edge_px, args.stride)
-    result = obstacles.run_pipeline(frame, args.pipeline)
-    result = obstacles.inflate(
-        result, r, args.obstacle_margin, args.disp_err, config.OBSTACLE_MAX_MARGIN
-    )
-    if tracker is not None:
-        result = tracker.update(result, r)
-    return result
-
-
-def draw_obstacles(view: np.ndarray, result, r: Rectification, shape, args) -> None:
+def draw_obstacles(
+    view: np.ndarray, result, report, r: Rectification, shape, args, panel: bool
+) -> np.ndarray:
+    """Obstacle outlines on the left image. With --top-down and `panel` (snapshots), the
+    top-down view is added on the right at image height: returns a new, wider array.
+    With a display it gets its own window instead (show_top_down)."""
     h, w = shape  # draw on the full-size image, whatever stride the pipeline used
-    obstacles.draw(view, result, obstacles.intrinsics(r, w, h), args.obstacle_algo)
+    k = obstacles.intrinsics(r, w, h)
+    if result is not None:
+        obstacles.draw(view, result, k, args.obstacle_algo, report, args.max_range)
+    if args.top_down and panel:
+        view = np.hstack([view, top_down(result, report, k, h, args)])
+    return view
+
+
+def top_down(result, report, k, size: int, args) -> np.ndarray:
+    return obstacles.top_down(
+        result, report, args.obstacle_algo, k, args.max_range, size, args.too_close
+    )
+
+
+def show_top_down(result, report, r: Rectification, shape, args) -> None:
+    h, w = shape
+    k = obstacles.intrinsics(r, w, h)
+    cv.imshow(TOP_WINDOW, top_down(result, report, k, args.top_down_px, args))
+
+
+def open_3d(args):
+    try:
+        return obstacles.Viewer3D(args.max_range, args.size_3d)
+    except (RuntimeError, ValueError) as e:
+        sys.exit(f"--3d: {e}")
 
 
 def run_images(args, matcher: StereoMatcher) -> None:
@@ -167,12 +185,22 @@ def run_images(args, matcher: StereoMatcher) -> None:
     if args.obstacles:
         if r is None:
             sys.exit("--obstacles needs the calibration for distances: drop --rectified")
-        result = find_obstacles(disp, r, args)
-        draw_obstacles(view, result, r, disp.shape, args)
-        log.info("obstacles: %s", obstacles.summary(result))
+        result, report = args.stage.run(disp, r)
+        view = draw_obstacles(view, result, report, r, disp.shape, args, panel=True)
+        log.info("obstacles: %s", obstacles.summary(result, report))
     args.snapshot.parent.mkdir(parents=True, exist_ok=True)
     cv.imwrite(str(args.snapshot), view)
     log.info("wrote %s", args.snapshot)
+    if args.view_3d:
+        v3d = open_3d(args)
+        v3d.show(result, report, args.obstacle_algo, args.stage.last_frame)
+        log.info("3D window open; close it to exit")
+        try:
+            while v3d.poll():
+                time.sleep(0.01)
+        except KeyboardInterrupt:
+            pass
+        v3d.close()
 
 
 def run_live(args, matcher: StereoMatcher) -> None:
@@ -184,18 +212,26 @@ def run_live(args, matcher: StereoMatcher) -> None:
     headless = args.headless or no_display()
     if headless:
         args.snapshot.parent.mkdir(parents=True, exist_ok=True)
+    if args.view_3d and headless:
+        if not args.view_3d_from_env:  # asked for on this run: say so instead of ignoring it
+            sys.exit("--3d needs a display: drop --headless, or use --top-down (in the snapshot)")
+        log.warning("no display: GCS_OBSTACLE_3D ignored (--top-down works headless)")
+        args.view_3d = False
+    v3d = open_3d(args) if args.view_3d else None
+    ## short waits keep the 3D window responsive between pairs
+    wait_s = 0.02 if v3d is not None else 0.1
 
-    tracker = None
     if args.obstacles:
         tracker = obstacles.ObstacleTracker(
             args.obstacle_confirm, args.obstacle_hold, config.OBSTACLE_GATE, args.disp_err
         )
-        if not tracker.active:
-            tracker = None
+        args.stage.tracker = tracker if tracker.active else None
     ## The obstacle stage runs at most args.obstacle_hz times a second, on the newest pair;
     ## frames in between show the last result.
     min_gap = 1 / args.obstacle_hz
-    count, times, view, result = 0, [], None, None
+    count, times, view, result, report = 0, [], None, None, None
+    top_shown = False
+    was_close = False
     obs_runs, obs_times, last_obs = 0, [], -np.inf
     last_log = time.monotonic()
     arrivals: deque[float] = deque()
@@ -203,7 +239,7 @@ def run_live(args, matcher: StereoMatcher) -> None:
         with Receiver(args.port, args.host, args.source) as rx:
             prev_stats = replace(rx.asm.stats)
             while True:
-                pair = rx.get(timeout=0.1)
+                pair = rx.get(timeout=wait_s)
                 if pair is not None:
                     count += 1
                     arrivals.append(time.monotonic())
@@ -222,12 +258,27 @@ def run_live(args, matcher: StereoMatcher) -> None:
                     if args.obstacles:
                         if time.monotonic() - last_obs >= min_gap:
                             last_obs = time.monotonic()
-                            result = find_obstacles(
-                                disp, r, args, pair.frame_id, pair.left.t_capture_us, tracker
+                            result, report = args.stage.run(
+                                disp, r, pair.frame_id, pair.left.t_capture_us
                             )
                             obs_runs += 1
                             obs_times.append((time.monotonic() - last_obs) * 1000)
-                        draw_obstacles(view, result, r, disp.shape, args)
+                            close = report is not None and report.too_close
+                            if close and not was_close:
+                                log.warning(
+                                    "frame %d: %s", pair.frame_id, obstacles.alert_text(report)
+                                )
+                            elif was_close and not close:
+                                log.info("frame %d: clear again", pair.frame_id)
+                            was_close = close
+                            if v3d is not None:
+                                v3d.show(result, report, args.obstacle_algo, args.stage.last_frame)
+                        view = draw_obstacles(
+                            view, result, report, r, disp.shape, args, panel=headless
+                        )
+                        if args.top_down and not headless:
+                            show_top_down(result, report, r, disp.shape, args)
+                            top_shown = True
 
                 if not headless and view is not None:
                     cv.imshow(
@@ -240,12 +291,18 @@ def run_live(args, matcher: StereoMatcher) -> None:
                             interpolation=cv.INTER_NEAREST,
                         ),
                     )
+                ## OpenCV first: Open3D's poll_events() empties the macOS event queue, keys
+                ## for the OpenCV windows included, and OpenCV only sees keys in waitKey.
                 if not headless:
                     key = cv.waitKey(1) & 0xFF
-                    if key == ord("q") or (
-                        view is not None and cv.getWindowProperty(WINDOW, cv.WND_PROP_VISIBLE) < 1
+                    if (
+                        key in QUIT_KEYS
+                        or window_closed(WINDOW, view is not None)
+                        or window_closed(TOP_WINDOW, top_shown)
                     ):
                         break
+                if v3d is not None and not v3d.poll():
+                    break  # 3D window closed, or q / Esc in it
 
                 now = time.monotonic()
                 if now - last_log >= 5.0:
@@ -265,7 +322,7 @@ def run_live(args, matcher: StereoMatcher) -> None:
                             "obstacles: %.1f Hz, %.0f ms each: %s",
                             hz,
                             np.mean(obs_times) if obs_times else 0,
-                            obstacles.summary(result),
+                            obstacles.summary(result, report),
                         )
                         if hz < 1:
                             log.warning(
@@ -279,6 +336,9 @@ def run_live(args, matcher: StereoMatcher) -> None:
                     obs_runs, obs_times = 0, []
     except KeyboardInterrupt:
         pass
+    finally:
+        if v3d is not None:
+            v3d.close()
     if not headless:
         cv.destroyAllWindows()
 
@@ -424,7 +484,57 @@ def main(argv: list[str] | None = None) -> None:
         help="--obstacles, live: keep a reported obstacle this many missed runs "
         f"(default {config.OBSTACLE_HOLD})",
     )
+    parser.add_argument(
+        "--too-close",
+        type=float,
+        default=config.OBSTACLE_TOO_CLOSE,
+        metavar="M",
+        help="--obstacles: draw red and log polytopes (margin included) within this many "
+        f"metres of the camera; 0 = off (default {config.OBSTACLE_TOO_CLOSE:g})",
+    )
+    parser.add_argument(
+        "--body-radius",
+        type=float,
+        default=config.OBSTACLE_BODY_RADIUS,
+        help="--obstacles: vehicle radius, m, added to --too-close "
+        f"(default {config.OBSTACLE_BODY_RADIUS:g})",
+    )
+    parser.add_argument(
+        "--top-down",
+        action=argparse.BooleanOptionalAction,
+        default=config.OBSTACLE_TOP_DOWN,
+        help="add a bird's-eye panel of the obstacles to the view (and snapshot); "
+        f"implies --obstacles (default {config.OBSTACLE_TOP_DOWN})",
+    )
+    parser.add_argument(
+        "--3d",
+        dest="view_3d",
+        action=argparse.BooleanOptionalAction,
+        default=None,  # None: GCS_OBSTACLE_3D, which is skipped (not an error) headless
+        help="also show the obstacles and point cloud in an Open3D window (needs a display); "
+        f"implies --obstacles (default {config.OBSTACLE_3D})",
+    )
+    parser.add_argument(
+        "--top-down-px",
+        type=int,
+        default=config.OBSTACLE_TOP_DOWN_PX,
+        help="--top-down with a display: size of its square window, px "
+        f"(default {config.OBSTACLE_TOP_DOWN_PX})",
+    )
+    parser.add_argument(
+        "--3d-size",
+        dest="size_3d",
+        default=config.OBSTACLE_3D_SIZE,
+        metavar="WxH",
+        help=f"--3d: window size (default {config.OBSTACLE_3D_SIZE})",
+    )
     args = parser.parse_args(argv)
+    if args.top_down_px < 100:
+        parser.error("--top-down-px must be >= 100")
+    args.view_3d_from_env = args.view_3d is None
+    if args.view_3d_from_env:
+        args.view_3d = config.OBSTACLE_3D
+    args.obstacles = args.obstacles or args.top_down or args.view_3d
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ## `docker stop` sends SIGTERM, which PID 1 otherwise ignores.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -438,20 +548,29 @@ def main(argv: list[str] | None = None) -> None:
     log.info("depth algorithm: %r", matcher)
     if args.obstacles:
         try:
-            args.pipeline = obstacles.pipeline_config(
-                args.obstacle_algo, args.max_range, args.floor
+            args.stage = obstacles.ObstacleStage(
+                algo=args.obstacle_algo,
+                max_range=args.max_range,
+                floor=args.floor,
+                edge_px=args.edge_px,
+                stride=args.stride,
+                margin=args.obstacle_margin,
+                disp_err=args.disp_err,
+                too_close=args.too_close,
+                body_radius=args.body_radius,
             )
             obstacles.parse_confirm(args.obstacle_confirm)
-            if args.stride < 1 or args.obstacle_hz <= 0:
-                raise ValueError("--stride must be >= 1 and --obstacle-hz > 0")
+            if args.obstacle_hz <= 0:
+                raise ValueError("--obstacle-hz must be > 0")
         except ValueError as e:
             sys.exit(f"--obstacles: {e}")
         log.info(
-            "obstacles: %s, max range %.1f m, floor removal %s, stride %d",
+            "obstacles: %s, max range %.1f m, floor removal %s, stride %d, too close %s",
             args.obstacle_algo,
             args.max_range,
             "on" if args.floor else "off",
             args.stride,
+            f"{args.too_close:g} m" if args.too_close > 0 else "off",
         )
     if args.images:
         run_images(args, matcher)

@@ -42,13 +42,21 @@ modules/
 main.py          entry point: live depth (same as python -m modules.depth)
 src/polytope3d/  depth image → point cloud → floor removal → clusters → polytopes
   contracts.py     Intrinsics, DepthFrame (float32 metres), Plane
+  polytope.py      Polytope (H-representation A x <= b), DegenerateGeometry
   reconstruction.py  depth → 3D points (camera frame: X right, Y down, Z forward)
   preprocessing.py   voxel downsample, outlier removal, floor plane fit
   clustering.py      Euclidean / DBSCAN obstacle clustering
-  algos/             fitters: aabb, obb, kdop14, kdop26, hull, hull_simple, split_obb
+  algos/             fitters: aabb, obb, kdop14, kdop26, hull, hull_simple;
+                     multi-part: split_obb, vhacd (concave decomposition)
   pipeline.py        run_pipeline(frame, PipelineConfig) with per-stage timings
-  metrics.py, synthetic.py  volume/gap/containment metrics; synthetic test scenes
-scripts/         demo.py (pipeline on a synthetic scene), compare_algos.py
+  safety.py          too-close check: exact distance from a point/sphere to each polytope
+  iris.py            IRIS-style convex free-space region around a seed, avoiding obstacles
+  wire.py            binary packet (CRC32) for sending polytopes to the Pico / a planner
+  io.py              DepthFrame .npz save/load (recordings, main.py --record)
+  viewer.py          Open3D geometry helpers for scripts/view3d.py
+  benchmark.py       sequence evaluation: timings, quality, temporal jitter, CSV/JSON
+  metrics.py, synthetic.py, scenes.py  volume/gap/containment metrics; synthetic scenes
+scripts/         demo.py, compare_algos.py, benchmark.py, view3d.py (see below)
 tests/           pytest suite for polytope3d
 data/            runtime output: calibration images, calib.npz, snapshots (gitignored)
 .env.example     every setting with its default
@@ -234,13 +242,54 @@ the floor, clusters what's left and fits each cluster with the algorithms in
 On the live stream, `--obstacles` converts each disparity map to a `DepthFrame`
 (`modules/obstacles.py`, intrinsics from the rectified `P1`), runs the pipeline
 with one fitter and outlines each obstacle on the left image, labelled with the
-distance to its nearest point. Headless, it logs the obstacle count and distances.
+distance to its nearest point. Polytopes are coloured by distance with the
+disparity view's colour map: dark red at the camera, through orange, yellow and
+green, to blue at `--max-range` (each part of a multi-part fit by its own
+nearest point). Polytopes (safety margin included) within `--too-close` m of the
+camera are drawn thicker, with a red `TOO CLOSE` line, and
+a warning is logged when that starts (and an info line when it clears). Headless,
+it logs the obstacle count, distances and too-close state.
 
 ```bash
 uv run main.py --obstacles                           # aabb boxes, depth up to 4 m
 uv run main.py --obstacles --obstacle-algo hull_simple --max-range 3
 uv run main.py --obstacles --images data/calib/0000_L.png data/calib/0000_R.png
+
+# development views (each implies --obstacles)
+uv run main.py --top-down               # + bird's-eye view (own window; panel in snapshots)
+uv run main.py --3d                     # + Open3D window with the point cloud (needs a display)
+uv run main.py --3d --top-down --obstacle-algo vhacd
+
+# save every frame's depth as a DepthFrame .npz, for offline tuning / benchmarking
+uv run main.py --record data/run01
 ```
+
+`--obstacle-algo` takes any fitter in `polytope3d.algos`: the single-polytope
+`aabb`, `obb`, `kdop14`, `kdop26`, `hull`, `hull_simple`, or the multi-part
+`split_obb` and `vhacd`. `vhacd` (V-HACD-style) measures each cluster's concavity
+on a voxel grid and, if it's concave, cuts it at the plane (searched along the
+PCA axes) that minimizes the parts' total hull volume, then fits each part with a
+simplified hull. It suits L-shaped or hollow obstacles that one hull would
+over-cover.
+
+`--top-down` shows the obstacles seen from above (X right, Z forward, camera at
+the bottom), with a ring per metre, the field of view, the `--too-close`
+distance as a dashed red arc, each obstacle's points and its polytopes filled,
+all in the same distance colours (scale on the right). Too-close polytopes get a
+thicker outline and a white line from the camera to their nearest point. With a display it opens in its own square window
+(`--top-down-px`, default 640); in `--headless` and `--images` snapshots it's a
+third panel at image height. `--3d` opens an Open3D window (`--3d-size`, default
+1280x800) next to the 2D one, updated each time the obstacle stage runs: the scene's point cloud in
+grey (up to `--max-range`), each obstacle's points and polytope wireframes in the
+distance colours, and a white line from the camera to each too-close polytope. Drag to rotate, scroll to zoom. `q` or Esc in any window (depth, top-down or
+3D), or closing any of them, ends the program.
+With `--images` it stays open until closed. It needs a display, so not in
+Docker; use `--top-down` there. To have them on every run, set
+`GCS_OBSTACLE_TOP_DOWN=true` / `GCS_OBSTACLE_3D=true` in `.env`
+(`--no-top-down` / `--no-3d` turn them off for one run). `GCS_OBSTACLE_3D` is
+skipped with a warning when there's no display; `--3d` on the command line is an
+error then. `scripts/view3d.py --live` is the 3D window
+alone, with M to cycle fitters.
 
 Around the generic pipeline, `modules/obstacles.py` adds filters for how stereo
 depth behaves (error grows with Z², point spacing grows with Z, edges smear):
@@ -253,6 +302,7 @@ depth behaves (error grows with Z², point spacing grows with Z, edges smear):
 | Floor | Off by default. The rig is for a drone: the floor may be out of view, RANSAC would then remove another plane (e.g. a wall), and the ground is an obstacle too. `--floor` turns it on for a ground robot. | `--floor` / `GCS_OBSTACLE_FLOOR` (false) |
 | Stride | The point cloud uses every Nth depth pixel each way (intrinsics scaled to match), N² fewer points. | `--stride` / `GCS_OBSTACLE_STRIDE` (2) |
 | Rate | Live: the obstacle stage runs at most N times per second, on the newest pair, and warns below 1 Hz. The target is 1-10 Hz. | `--obstacle-hz` / `GCS_OBSTACLE_HZ` (10) |
+| Too close | Exact distance from a sphere of `--body-radius` around the camera to each polytope (`polytope3d.safety`); red within `--too-close` m. If the distance solver fails it reports too close rather than clear. | `--too-close` / `GCS_OBSTACLE_TOO_CLOSE` (1.0 m, 0 = off), `--body-radius` / `GCS_OBSTACLE_BODY_RADIUS` (0) |
 | Persistence | Live only, **off by default**: report an obstacle once seen in N of the last M runs, keep it for a few missed runs. With no pose it tracks in the camera frame, so it adds latency and holds obstacles where they used to be. Only for a slow or hovering rig. | `--obstacle-confirm` (1/1 = off), `--obstacle-hold` (0), `GCS_OBSTACLE_GATE` (0.3 m) |
 
 The obstacle stage takes about 60 ms per frame at stride 2 on an M-series Mac
@@ -265,12 +315,47 @@ use that time, not the time the result arrives.
 floor fitting assumes the camera is roughly level (Y down); without it, or when no
 floor is found, everything in range counts as an obstacle.
 
-The scripts run on synthetic scenes and save figures to `scratch/` (gitignored):
+Other parts of `polytope3d` for consumers of the polytopes:
+
+- `safety.check_too_close(polytopes, threshold, origin=..., body_radius=...)`:
+  exact Euclidean distance from a sphere (default: the camera origin) to each
+  convex polytope, nearest hits first, with a cheap half-space bound to skip
+  far ones.
+- `iris.inflate_free_space(seed, obstacles, bounds_lo, bounds_hi)`: grows a
+  convex obstacle-free polytope around `seed` (e.g. the drone's position) inside
+  a workspace box, IRIS-style (separating planes, then the largest inscribed
+  ball), as a free-space region for a planner.
+- `wire.encode_packet(polytopes, frame_id=, t_capture_us=, too_close=)` /
+  `decode_packet()`: versioned little-endian packet with CRC32 (magic `0x5033`).
+  Fixed-direction fitters (`aabb`, `kdop14`, `kdop26`) send only the plane
+  offsets (24 B for a box); others send each plane's normal and offset. Offsets
+  are rounded up to float32, so a polytope never shrinks in transit.
+- `io.save_frame()` / `load_frame()` / `list_sequence()`: DepthFrame `.npz`
+  files, as written by `main.py --record`.
+
+The scripts use synthetic scenes (`polytope3d.scenes`: `simple`, `stress`) or a
+recorded `.npz` folder, and save figures to `scratch/` (gitignored):
 
 ```bash
 uv run python scripts/demo.py --method hull_simple
 uv run python scripts/compare_algos.py --points 20000 --repeats 10
+
+# timings, quality metrics and frame-to-frame jitter per fitter; CSV/JSON + plots
+uv run python scripts/benchmark.py --scene stress --frames 10
+uv run python scripts/benchmark.py --recording data/run01 --no-floor --range-norm
+
+# interactive Open3D 3D view: M cycles the fitter, N/P step frames, Q quits;
+# obstacles within --threshold m (default GCS_OBSTACLE_TOO_CLOSE) are drawn red
+uv run python scripts/view3d.py --scene stress --threshold 3.0
+uv run python scripts/view3d.py --recording data/run01 --no-floor --range-norm
+uv run python scripts/view3d.py --live --method hull_simple --depth-algo hitnet --wls
 ```
+
+`view3d.py --live` runs the same obstacle stage as `main.py --obstacles`
+(`modules.obstacles.ObstacleStage`: flying-pixel filter, range-normalized
+outliers, depth-error margin, tracker, too-close check) with the same `GCS_*`
+defaults, including floor removal off, so the 3D view matches the 2D one. Its
+`--depth-algo` takes any matcher (default `GCS_DEPTH_ALGO`).
 
 ## Tests and lint
 
@@ -278,6 +363,9 @@ uv run python scripts/compare_algos.py --points 20000 --repeats 10
 uv run pytest        # polytope3d tests
 uvx ruff check .
 ```
+
+CI (`.github/workflows/ci.yml`) runs `ruff check` and `ruff format --check` on
+`src tests scripts`, then `pytest`, on every push and pull request to `main`.
 
 ## Running with Docker
 

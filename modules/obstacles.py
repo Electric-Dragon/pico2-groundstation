@@ -1,10 +1,15 @@
 """Bridge from stereo depth to obstacle polytopes (polytope3d).
 
-  tracker = ObstacleTracker()                     # live stream only
+  stage = ObstacleStage(algo="aabb", tracker=ObstacleTracker())  # tracker: live only
+  result, report = stage.run(disp, rect, pair.frame_id, pair.left.t_capture_us)
+  draw(view, result, intrinsics(rect, w, h), "aabb", report)
+
+ObstacleStage.run is, step by step:
+
   frame = to_depth_frame(disp, rect, pair.frame_id, pair.left.t_capture_us)
   result = inflate(run_pipeline(frame, pipeline_config()), rect)
   result = tracker.update(result, rect)
-  draw(view, result, frame.intrinsics, "aabb")
+  report = check_safety(result, "aabb", too_close=1.0)
 
 The depth image is in the rectified left camera's frame, so its intrinsics come
 from P1 (not K_l). Used by `python -m modules.depth --obstacles`.
@@ -17,10 +22,15 @@ Stereo-specific filtering around polytope3d's generic pipeline:
   - inflate() grows each polytope by a margin that follows the stereo depth error,
     which grows with Z².
   - ObstacleTracker reports an obstacle only once it persists over several frames.
+  - check_safety() flags polytopes (margin included) too close to the camera.
+
+ObstacleStage is shared by `modules.depth --obstacles` and `scripts/view3d.py --live`,
+so both show the same obstacles.
 """
 
+import logging
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import cv2 as cv
 import numpy as np
@@ -29,15 +39,21 @@ from polytope3d.algos import ALGORITHMS, MULTI_ALGORITHMS
 from polytope3d.contracts import DepthFrame, Intrinsics
 from polytope3d.pipeline import PipelineConfig, PipelineResult, run_pipeline
 from polytope3d.polytope import DegenerateGeometry
-from polytope3d.reconstruction import project_points
+from polytope3d.reconstruction import depth_to_points, project_points
+from polytope3d.safety import SafetyReport, check_too_close
 
 from . import config
 from .depth import depth_mm
 from .rectify import Rectification
 
+log = logging.getLogger(__name__)
+
 __all__ = [
     "FITTERS",
+    "ObstacleStage",
     "ObstacleTracker",
+    "Viewer3D",
+    "check_safety",
     "depth_error_m",
     "draw",
     "inflate",
@@ -46,13 +62,33 @@ __all__ = [
     "run_pipeline",
     "summary",
     "to_depth_frame",
+    "top_down",
 ]
 
 ## Names accepted by --obstacle-algo / GCS_OBSTACLE_ALGO.
 FITTERS: list[str] = [*ALGORITHMS, *MULTI_ALGORITHMS]
 
-## One BGR colour per obstacle, cycled.
-COLORS = [(0, 0, 255), (255, 128, 0), (0, 200, 0), (0, 200, 255), (255, 0, 255), (255, 255, 0)]
+## Too-close text and the alarm-distance arc. Polytopes themselves are coloured by distance.
+ALERT = (0, 0, 255)
+
+
+def distance_colors(z, max_range: float) -> np.ndarray:
+    """(N, 3) uint8 BGR for distances z (m): the disparity view's TURBO colour map, dark red
+    at 0 m through yellow and green to dark blue at max_range (and beyond)."""
+    v = np.clip(1 - np.asarray(z, np.float64).ravel() / max_range, 0, 1)
+    lut = np.round(v * 255).astype(np.uint8).reshape(-1, 1)
+    return cv.applyColorMap(lut, cv.COLORMAP_TURBO).reshape(-1, 3)
+
+
+def distance_color(z: float, max_range: float) -> tuple[int, int, int]:
+    return tuple(int(c) for c in distance_colors([z], max_range)[0])
+
+
+def part_distance(poly, obstacle) -> float:
+    """Distance (Z, m) of the nearest of the obstacle's points inside this polytope, so each
+    part of a multi-part fit (split_obb, vhacd) gets its own colour."""
+    inside = poly.contains(obstacle.points)
+    return float(obstacle.points[inside, 2].min()) if inside.any() else nearest_m(obstacle)
 
 
 def intrinsics(r: Rectification, width: int, height: int) -> Intrinsics:
@@ -266,9 +302,85 @@ class ObstacleTracker:
         for t in self.tracks:
             t.confirmed = t.confirmed or sum(t.hits) >= self.n
             if t.confirmed:
-                out.append(replace(t.obstacle, id=t.id))
+                ## polytopes carry the track id too, so too-close hits name the right one
+                polys = {
+                    name: [replace(p, obstacle_id=t.id) for p in parts]
+                    for name, parts in t.obstacle.polytopes.items()
+                }
+                out.append(replace(t.obstacle, id=t.id, polytopes=polys))
         counts = {**result.counts, "detected": len(result.obstacles), "tracks": len(self.tracks)}
         return replace(result, obstacles=out, counts=counts)
+
+
+def check_safety(
+    result: PipelineResult,
+    algo: str,
+    too_close: float = config.OBSTACLE_TOO_CLOSE,
+    body_radius: float = config.OBSTACLE_BODY_RADIUS,
+) -> SafetyReport | None:
+    """Too-close check on `algo`'s polytopes, as they are (margin included): exact distance
+    from a sphere of body_radius around the camera origin. None if too_close is 0 (off).
+
+    If the distance solver fails, the report says too close (with no hits) rather than
+    clear: a false alarm is safer than a missed one."""
+    if too_close <= 0:
+        return None
+    polys = [p for o in result.obstacles for p in o.polytopes.get(algo, [])]
+    try:
+        return check_too_close(polys, too_close, body_radius=body_radius)
+    except RuntimeError as e:
+        log.warning("too-close check failed, reporting too close: %s", e)
+        return SafetyReport(True, 0.0, 0.0, (), 0, 0)
+
+
+@dataclass
+class ObstacleStage:
+    """The obstacle stage on one disparity map: depth frame (flying pixels removed,
+    strided) -> polytope3d with one fitter -> margin -> tracker (if any) -> too-close
+    check. `algo` may be changed between runs."""
+
+    algo: str = config.OBSTACLE_ALGO
+    max_range: float = config.OBSTACLE_MAX_RANGE
+    floor: bool = config.OBSTACLE_FLOOR
+    edge_px: float = config.OBSTACLE_EDGE_PX
+    stride: int = config.OBSTACLE_STRIDE
+    margin: float = config.OBSTACLE_MARGIN
+    disp_err: float = config.OBSTACLE_DISP_ERR
+    max_margin: float = config.OBSTACLE_MAX_MARGIN
+    too_close: float = config.OBSTACLE_TOO_CLOSE  # m, 0 = off
+    body_radius: float = config.OBSTACLE_BODY_RADIUS
+    tracker: ObstacleTracker | None = field(default=None, repr=False)
+    last_frame: DepthFrame | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        if self.stride < 1:
+            raise ValueError(f"stride must be >= 1, got {self.stride}")
+        if self.margin < 0 or self.disp_err < 0 or self.max_margin < self.margin:
+            raise ValueError("need margin >= 0, disp_err >= 0 and max_margin >= margin")
+        if self.too_close < 0 or self.body_radius < 0:
+            raise ValueError("too-close distance and body radius must be >= 0")
+        self.pipeline()  # unknown fitter, bad range
+
+    def pipeline(self) -> PipelineConfig:
+        return pipeline_config(self.algo, self.max_range, self.floor)
+
+    def run(
+        self, disp: np.ndarray, r: Rectification, frame_id: int = 0, t_capture_us: int = 0
+    ) -> tuple[PipelineResult, SafetyReport | None]:
+        frame = to_depth_frame(disp, r, frame_id, t_capture_us, self.edge_px, self.stride)
+        self.last_frame = frame  # for viewers that show the whole scene
+        result = run_pipeline(frame, self.pipeline())
+        result = inflate(result, r, self.margin, self.disp_err, self.max_margin)
+        if self.tracker is not None:
+            result = self.tracker.update(result, r)
+        return result, check_safety(result, self.algo, self.too_close, self.body_radius)
+
+
+def alert_text(report: SafetyReport) -> str:
+    if not report.hits:
+        return "TOO CLOSE (distance check failed)"
+    n = len(report.hits)
+    return f"TOO CLOSE {report.hits[0].clearance:.2f} m" + (f" ({n} polytopes)" if n > 1 else "")
 
 
 def nearest_m(obstacle) -> float:
@@ -279,8 +391,8 @@ def total_ms(result: PipelineResult) -> float:
     return sum(result.timings_ms.values())
 
 
-def summary(result: PipelineResult) -> str:
-    """One line for the log: obstacle count, nearest distances, floor, time."""
+def summary(result: PipelineResult, report: SafetyReport | None = None) -> str:
+    """One line for the log: obstacle count, nearest distances, floor, too close, time."""
     near = sorted(nearest_m(o) for o in result.obstacles)
     dists = " ".join(f"{z:.2f}" for z in near[:5]) + (" ..." if len(near) > 5 else "")
     text = f"{len(result.obstacles)} obstacles" + (f" (nearest m: {dists})" if near else "")
@@ -290,15 +402,27 @@ def summary(result: PipelineResult) -> str:
         )
     if result.floor is not None or "floor" in result.timings_ms:
         text += f", floor {'found' if result.floor is not None else 'not found'}"
+    if report is not None:
+        text += ", " + (alert_text(report) if report.too_close else "none too close")
     return text + f", {total_ms(result):.0f} ms"
 
 
-def draw(view: np.ndarray, result: PipelineResult, k: Intrinsics, algo: str) -> None:
-    """Outline each obstacle's polytope(s) on the left half of `view` (in place), with
-    the distance to its nearest point, and add an obstacle count line at the top left."""
+def draw(
+    view: np.ndarray,
+    result: PipelineResult,
+    k: Intrinsics,
+    algo: str,
+    report: SafetyReport | None = None,
+    max_range: float = config.OBSTACLE_MAX_RANGE,
+) -> None:
+    """Outline each obstacle's polytope(s) on the left half of `view` (in place), coloured
+    by distance like the disparity view (red = near, blue = max_range), with the distance
+    to its nearest point, and add an obstacle count line at the top left. Polytopes in
+    `report.hits` are drawn thick, with a red TOO CLOSE line."""
+    hit = {(h.obstacle_id, h.part_id) for h in report.hits} if report else set()
     for o in result.obstacles:
-        color = COLORS[o.id % len(COLORS)]
-        outlines = []
+        color = distance_color(nearest_m(o), max_range)
+        drawn = False
         for poly in o.polytopes.get(algo, []):
             try:
                 v = poly.vertices()
@@ -307,10 +431,13 @@ def draw(view: np.ndarray, result: PipelineResult, k: Intrinsics, algo: str) -> 
             if (v[:, 2] <= 0.05).any():  # reaches behind the camera: projection is meaningless
                 continue
             uv = project_points(v, k)
-            outlines.append(cv.convexHull(np.round(uv).astype(np.int32)))
-        if not outlines:
+            outline = cv.convexHull(np.round(uv).astype(np.int32))
+            thick = 2 if (poly.obstacle_id, poly.part_id) in hit else 1
+            c = distance_color(part_distance(poly, o), max_range)
+            cv.polylines(view[:, : k.width], [outline], True, c, thick, cv.LINE_AA)
+            drawn = True
+        if not drawn:
             continue
-        cv.polylines(view[:, : k.width], outlines, True, color, 1, cv.LINE_AA)
         ## Label at the obstacle's nearest point: it was seen, so it is in the image even
         ## when the outline is bigger than the image (a wall, or an obstacle up close).
         u, v = project_points(o.points[[int(np.argmin(o.points[:, 2]))]], k)[0]
@@ -320,12 +447,185 @@ def draw(view: np.ndarray, result: PipelineResult, k: Intrinsics, algo: str) -> 
     floor = "  no floor" if result.floor is None and "floor" in result.timings_ms else ""
     line = f"{len(result.obstacles)} obstacles ({algo}) {total_ms(result):.0f} ms{floor}"
     _text(view, line, (6, 48), (255, 255, 255))
+    if report is not None and report.too_close:
+        _text(view, alert_text(report), (6, 64), ALERT)
 
 
-def _text(view, text, org, color):
+def _text(view, text, org, color, scale=0.42):
     ## Outline from 1 px offsets: a thicker stroke widens every glyph's advance in OpenCV,
     ## so a thick black copy drifts right of the text and leaves a ghost.
     x, y = org
     for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)):
-        cv.putText(view, text, (x + dx, y + dy), cv.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 1, cv.LINE_AA)
-    cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv.LINE_AA)
+        cv.putText(
+            view, text, (x + dx, y + dy), cv.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 1, cv.LINE_AA
+        )
+    cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv.LINE_AA)
+
+
+def top_down(
+    result: PipelineResult | None,
+    report: SafetyReport | None,
+    algo: str,
+    k: Intrinsics,
+    max_range: float,
+    size: int,
+    too_close: float = 0.0,
+) -> np.ndarray:
+    """Square BGR bird's-eye view (size x size px): X right, Z (forward) up, camera at the
+    bottom centre. Shows the field of view, a ring per metre, the too-close distance (red,
+    dashed), each obstacle's points and its polytope(s) seen from above, filled. Too-close
+    polytopes are outlined thicker, with a white line from the camera to their nearest
+    point. Polytopes and points are coloured by distance like the disparity view (scale on
+    the right). Text, lines and points grow with `size` (drawn for 240 px)."""
+    f = max(1.0, size / 240)  # size relative to the image-height panel
+    font, line, dot = 0.42 * f**0.7, max(1, round(f * 0.75)), max(1, round(f * 0.75))
+    img = np.full((size, size, 3), 24, np.uint8)
+    cam = np.array([size / 2, size - 8 * f])
+    scale = (size - 14 * f) / max_range  # px per metre; leaves room for the camera marker
+
+    def px(xz: np.ndarray) -> np.ndarray:
+        return np.round(cam + xz * [scale, -scale]).astype(np.int32)
+
+    c0 = tuple(int(v) for v in cam)
+    for z in np.arange(1.0, max_range + 1e-6, 1.0):
+        cv.circle(img, c0, int(z * scale), (70, 70, 70), line, cv.LINE_AA)
+        org = (c0[0] + int(3 * f), int(cam[1] - z * scale + 12 * f))
+        _text(img, f"{z:g}m", org, (140, 140, 140), font)
+    if too_close > 0:
+        r_px = int(too_close * scale)
+        for a in range(180, 360, 10):  # dashed half circle in front of the camera
+            cv.ellipse(img, c0, (r_px, r_px), 0, a, a + 5, ALERT, line, cv.LINE_AA)
+    for u in (0, k.width):  # field-of-view edges: x = (u - cx) / fx * z
+        x = (u - k.cx) / k.fx * max_range
+        end = tuple(px(np.array([x, max_range])))
+        cv.line(img, c0, end, (90, 90, 90), line, cv.LINE_AA)
+
+    ## distance scale on the right, aligned with Z: red at the camera, blue at max_range
+    bar_x = size - int(10 * f)
+    zs = np.linspace(0, max_range, 256)
+    ys = np.round(cam[1] - zs * scale).astype(int)
+    for z_c, y0, y1 in zip(distance_colors(zs, max_range), ys[:-1], ys[1:]):
+        cv.rectangle(img, (bar_x, int(y1)), (size - int(3 * f), int(y0)), tuple(int(c) for c in z_c), -1)
+
+    if result is not None:
+        hit = {(h.obstacle_id, h.part_id) for h in report.hits} if report else set()
+        overlay = img.copy()
+        outlines = []
+        for o in result.obstacles:
+            for poly in o.polytopes.get(algo, []):
+                try:
+                    v = poly.vertices()
+                except DegenerateGeometry:
+                    continue
+                c = distance_color(part_distance(poly, o), max_range)
+                outline = cv.convexHull(px(v[:, [0, 2]]))
+                cv.fillPoly(overlay, [outline], c)
+                thick = 2 * line if (poly.obstacle_id, poly.part_id) in hit else line
+                outlines.append((outline, c, thick))
+        img = cv.addWeighted(overlay, 0.35, img, 0.65, 0)
+        for outline, c, thick in outlines:
+            cv.polylines(img, [outline], True, c, thick, cv.LINE_AA)
+        for o in result.obstacles:
+            pts = px(o.points[:, [0, 2]])
+            colors = distance_colors(o.points[:, 2], max_range)
+            for dy in range(dot):  # dot x dot squares, so points stay visible when large
+                for dx in range(dot):
+                    q = pts + [dx, dy]
+                    ok = (q >= 0).all(1) & (q < size).all(1)
+                    img[q[ok, 1], q[ok, 0]] = colors[ok]
+        for h in report.hits if report else ():  # camera -> nearest point of each hit
+            end = tuple(px(np.asarray(h.closest_point)[[0, 2]]))
+            cv.line(img, c0, end, (255, 255, 255), line, cv.LINE_AA)
+    cv.drawMarker(img, c0, (255, 255, 255), cv.MARKER_TRIANGLE_UP, int(8 * f), line)
+    _text(img, "top-down", (int(6 * f), int(16 * f)), (255, 255, 255), font)
+    return img
+
+
+def parse_size(text: str) -> tuple[int, int]:
+    """'WxH' -> (W, H), both > 0."""
+    try:
+        w, h = (int(v) for v in text.lower().split("x"))
+    except ValueError:
+        raise ValueError(f"size must look like WxH (e.g. 1280x800), got {text!r}") from None
+    if w <= 0 or h <= 0:
+        raise ValueError(f"size needs W, H > 0, got {text!r}")
+    return w, h
+
+
+class Viewer3D:
+    """Open3D window for the live obstacle stage: the whole scene's points in grey, each
+    obstacle's points and polytope wireframes coloured by distance like the disparity view
+    (red = near), and a white line from the camera to the nearest point of each too-close
+    polytope. Viewed from behind the camera (Y down, Z forward) until you move it. Needs a
+    display."""
+
+    def __init__(
+        self, max_range: float, size: str = config.OBSTACLE_3D_SIZE, title: str = "obstacles 3D"
+    ):
+        import open3d as o3d
+
+        self.o3d, self.max_range = o3d, max_range
+        self.vis = o3d.visualization.Visualizer()
+        w, h = parse_size(size)
+        if not self.vis.create_window(title, w, h):
+            raise RuntimeError("could not open the 3D window (no display?)")
+        opt = self.vis.get_render_option()
+        opt.point_size = 2.0
+        opt.background_color = np.array([0.1, 0.1, 0.1])
+        self._placed = False
+
+    def show(self, result: PipelineResult, report: SafetyReport | None, algo: str, frame=None):
+        from polytope3d.viewer import polytope_wireframe
+
+        o3d, vec3 = self.o3d, self.o3d.utility.Vector3dVector
+
+        def rgb(bgr: np.ndarray) -> np.ndarray:
+            return bgr[..., ::-1].astype(np.float64) / 255
+
+        def lines(points, edges, color) -> object:
+            ls = o3d.geometry.LineSet()
+            ls.points = vec3(np.asarray(points, np.float64))
+            ls.lines = o3d.utility.Vector2iVector(np.asarray(edges, np.int32))
+            ls.paint_uniform_color(color)
+            return ls
+
+        geoms = [o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.3)]
+        for o in result.obstacles:
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = vec3(o.points.astype(np.float64))
+            pcd.colors = vec3(rgb(distance_colors(o.points[:, 2], self.max_range)))
+            geoms.append(pcd)
+            for poly in o.polytopes.get(algo, []):
+                try:
+                    verts, edges = polytope_wireframe(poly)
+                except (DegenerateGeometry, RuntimeError):  # RuntimeError: Qhull
+                    continue
+                c = rgb(np.array(distance_color(part_distance(poly, o), self.max_range)))
+                geoms.append(lines(verts, edges, c))
+        for h in report.hits if report else ():
+            geoms.append(lines([np.zeros(3), h.closest_point], [[0, 1]], (1.0, 1.0, 1.0)))
+        if frame is not None:
+            pts = depth_to_points(frame, 0.1, self.max_range)
+            if len(pts):
+                scene = self.o3d.geometry.PointCloud()
+                scene.points = self.o3d.utility.Vector3dVector(pts.astype(np.float64))
+                scene.paint_uniform_color((0.6, 0.6, 0.6))
+                geoms.insert(0, scene)  # first, so obstacle points draw on top
+        self.vis.clear_geometries()
+        for g in geoms:
+            self.vis.add_geometry(g, reset_bounding_box=not self._placed)
+        if not self._placed:  # first frame: fit the scene, seen from behind and above the camera
+            ctr = self.vis.get_view_control()
+            ctr.set_front([0.0, -0.5, -1.0])
+            ctr.set_up([0.0, -1.0, 0.0])
+            ctr.set_zoom(0.7)
+            self._placed = True
+
+    def poll(self) -> bool:
+        """Handle window events and redraw; False once the window was closed."""
+        alive = self.vis.poll_events()
+        self.vis.update_renderer()
+        return alive
+
+    def close(self) -> None:
+        self.vis.destroy_window()

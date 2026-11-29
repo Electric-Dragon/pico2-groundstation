@@ -1,14 +1,21 @@
 """Interactive 3D Open3D viewer for synthetic scenes, recorded .npz folders, or live Pico stream.
 
 Controls inside the window:
-  M     : cycle polytope algorithm (aabb -> obb -> kdop14 -> kdop26 -> hull -> hull_simple -> split_obb)
+  M     : cycle polytope algorithm (aabb -> obb -> kdop14 -> kdop26 -> hull -> hull_simple
+          -> split_obb -> vhacd)
   N / P : next / previous frame (when viewing a multi-frame recording)
   Q / Esc : quit
+
+Polytopes within --threshold m of the camera (plus --body-radius) are drawn red.
 
 Usage:
   uv run python scripts/view3d.py --scene stress --threshold 3.0
   uv run python scripts/view3d.py --recording data/wall_2m --no-floor --range-norm
   uv run python scripts/view3d.py --live --method hull_simple --threshold 1.5
+
+--live runs the same obstacle stage as `main.py --obstacles` (modules.obstacles.ObstacleStage:
+flying-pixel filter, range-normalized outliers, depth-error margin, too-close check), with the
+same GCS_* defaults, so the 3D view shows what the live 2D view shows.
 """
 
 import argparse
@@ -28,6 +35,12 @@ from polytope3d.scenes import SCENES, get_scene
 from polytope3d.viewer import build_open3d_geometries
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:  # for `modules` (live mode and its defaults)
+    sys.path.insert(0, str(ROOT))
+
+from modules import config
+from modules.depth import ALGORITHMS as DEPTH_ALGORITHMS
+
 ALL_ALGOS = (*ALGORITHMS, *MULTI_ALGORITHMS)
 
 
@@ -38,7 +51,7 @@ def _load_offline_frames(args):
             raise SystemExit(f"no .npz files found in {args.recording}")
         frames = [load_frame(p) for p in files]
         cfg = PipelineConfig(
-            remove_floor=not args.no_floor,
+            remove_floor=args.floor,
             outlier_range_normalized=args.range_norm,
             algorithms=ALL_ALGOS,
         )
@@ -46,7 +59,7 @@ def _load_offline_frames(args):
     scene = get_scene(args.scene)
     cfg = PipelineConfig(
         **scene.pipeline,
-        remove_floor=not args.no_floor,
+        remove_floor=args.floor,
         outlier_range_normalized=args.range_norm,
         algorithms=ALL_ALGOS,
     )
@@ -117,9 +130,7 @@ def _run_offline(args):
 
 
 def _run_live(args):
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    from modules import config, obstacles
+    from modules import obstacles
     from modules.depth import create as create_matcher
     from modules.depth.wls import WLS
     from modules.receiver import Receiver
@@ -130,9 +141,23 @@ def _run_live(args):
         raise SystemExit(f"{calib} not found: calibrate the stereo rig first")
 
     rect = Rectifier.from_file(calib, config.ALPHA)
-    matcher = create_matcher(args.depth_algo, num_disparities=config.NUM_DISPARITIES)
-    if args.wls:
-        matcher = WLS(matcher, config.WLS_LAMBDA, config.WLS_SIGMA, config.WLS_FILL)
+    try:
+        matcher = create_matcher(args.depth_algo, num_disparities=config.NUM_DISPARITIES)
+        if args.wls:
+            matcher = WLS(matcher, config.WLS_LAMBDA, config.WLS_SIGMA, config.WLS_FILL)
+        tracker = obstacles.ObstacleTracker()
+        stage = obstacles.ObstacleStage(
+            algo=args.method,
+            max_range=args.max_range,
+            floor=args.floor,
+            stride=args.stride,
+            too_close=args.threshold,
+            body_radius=args.body_radius,
+            tracker=tracker if tracker.active else None,
+        )
+    except ValueError as e:  # bad settings, e.g. from .env
+        raise SystemExit(str(e)) from None
+    print(f"[live] depth {matcher!r}; obstacles {stage!r}")
 
     state = {"algo_idx": ALL_ALGOS.index(args.method)}
     vis = o3d.visualization.VisualizerWithKeyCallback()
@@ -159,40 +184,20 @@ def _run_live(args):
                 now = time.monotonic()
                 if pair is not None and now - last_run >= min_gap:
                     last_run = now
-                    method = ALL_ALGOS[state["algo_idx"]]
+                    stage.algo = ALL_ALGOS[state["algo_idx"]]
                     r = rect.at(pair.left.image.shape[::-1])
                     left, right = r.rectify(pair.left.image, pair.right.image)
                     missing = r.rectify_missing(pair.left.missing, pair.right.missing)
                     disp = matcher.compute(left, right, missing)
-                    frame = obstacles.to_depth_frame(
-                        disp,
-                        r,
-                        pair.frame_id,
-                        pair.left.t_capture_us,
-                        edge_px=config.OBSTACLE_EDGE_PX,
-                        stride=args.stride,
+                    result, report = stage.run(disp, r, pair.frame_id, pair.left.t_capture_us)
+                    alert_ids = (
+                        {(h.obstacle_id, h.part_id) for h in report.hits} if report else set()
                     )
-                    cfg = obstacles.pipeline_config(
-                        method, max_range=args.max_range, remove_floor=not args.no_floor
-                    )
-                    result = run_pipeline(frame, cfg)
-                    result = obstacles.inflate(
-                        result,
-                        r,
-                        config.OBSTACLE_MARGIN,
-                        config.OBSTACLE_DISP_ERR,
-                        config.OBSTACLE_MAX_MARGIN,
-                    )
-                    polys = [p for o in result.obstacles for p in o.polytopes.get(method, [])]
-                    report = check_too_close(polys, args.threshold, body_radius=args.body_radius)
-                    alert_ids = {(h.obstacle_id, h.part_id) for h in report.hits}
                     print(
-                        f"[live #{pair.frame_id}] method={method:11s} "
-                        f"obstacles={len(result.obstacles)} too_close={report.too_close} "
-                        f"min_clearance={report.min_clearance:.2f}m"
+                        f"[live #{pair.frame_id}] {stage.algo:11s} {obstacles.summary(result, report)}"
                     )
                     vis.clear_geometries()
-                    for g in build_open3d_geometries(result, method, too_close_ids=alert_ids):
+                    for g in build_open3d_geometries(result, stage.algo, too_close_ids=alert_ids):
                         vis.add_geometry(g, reset_bounding_box=first_frame)
                     first_frame = False
                 vis.update_renderer()
@@ -209,22 +214,59 @@ def main():
     src.add_argument("--recording", type=Path, help="folder of recorded DepthFrame .npz files")
     src.add_argument("--live", action="store_true", help="stream live stereo frames over UDP")
     parser.add_argument("--method", default="hull_simple", choices=ALL_ALGOS)
-    parser.add_argument("--threshold", type=float, default=2.0, help="too-close alert distance (m)")
     parser.add_argument(
-        "--body-radius", type=float, default=0.0, help="vehicle clearance radius (m)"
+        "--threshold",
+        type=float,
+        default=config.OBSTACLE_TOO_CLOSE,
+        help=f"too-close alert distance, m; 0 = off (default GCS_OBSTACLE_TOO_CLOSE, "
+        f"{config.OBSTACLE_TOO_CLOSE:g})",
+    )
+    parser.add_argument(
+        "--body-radius",
+        type=float,
+        default=config.OBSTACLE_BODY_RADIUS,
+        help=f"vehicle clearance radius, m (default {config.OBSTACLE_BODY_RADIUS:g})",
     )
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--no-floor", action="store_true")
-    parser.add_argument("--range-norm", action="store_true")
+    parser.add_argument(
+        "--floor",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="remove a fitted floor plane (default: on for --scene/--recording, "
+        f"GCS_OBSTACLE_FLOOR ({config.OBSTACLE_FLOOR}) for --live)",
+    )
+    parser.add_argument("--range-norm", action="store_true", help="offline; always on in --live")
     # Live-only options
     parser.add_argument("--calib", type=Path, default=None, help="live: path to calib.npz")
     parser.add_argument("--port", type=int, default=None, help="live: UDP port (default GCS_PORT)")
-    parser.add_argument("--depth-algo", default="sgbm", choices=["sgbm", "census-sgm", "elas"])
-    parser.add_argument("--wls", action="store_true", help="live: enable WLS disparity filter")
-    parser.add_argument("--stride", type=int, default=2, help="live: pixel subsample stride")
-    parser.add_argument("--max-range", type=float, default=4.0, help="live: max depth in metres")
+    parser.add_argument(
+        "--depth-algo",
+        default=config.DEPTH_ALGO,
+        choices=list(DEPTH_ALGORITHMS),
+        help=f"live: stereo matcher (default GCS_DEPTH_ALGO, {config.DEPTH_ALGO})",
+    )
+    parser.add_argument(
+        "--wls",
+        action=argparse.BooleanOptionalAction,
+        default=config.WLS,
+        help="live: WLS disparity filter (default GCS_WLS)",
+    )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=config.OBSTACLE_STRIDE,
+        help=f"live: pixel subsample stride (default {config.OBSTACLE_STRIDE})",
+    )
+    parser.add_argument(
+        "--max-range",
+        type=float,
+        default=config.OBSTACLE_MAX_RANGE,
+        help=f"live: max depth in metres (default {config.OBSTACLE_MAX_RANGE:g})",
+    )
     parser.add_argument("--hz", type=float, default=5.0, help="live: max 3D refresh rate (Hz)")
     args = parser.parse_args()
+    if args.floor is None:
+        args.floor = config.OBSTACLE_FLOOR if args.live else True
 
     if args.live:
         _run_live(args)

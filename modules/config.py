@@ -90,7 +90,7 @@ if CAM_LEFT == CAM_RIGHT:
 ## ---- obstacles (polytope3d on live depth, `modules.depth --obstacles`) ----
 OBSTACLE_ALGO: str = _get(
     "GCS_OBSTACLE_ALGO", "aabb"
-)  # aabb|obb|kdop14|kdop26|hull|hull_simple|split_obb
+)  # aabb|obb|kdop14|kdop26|hull|hull_simple|split_obb|vhacd
 OBSTACLE_MAX_RANGE: float = _get(
     "GCS_OBSTACLE_MAX_RANGE", 4.0, float
 )  # metres; stereo error grows with Z²
@@ -111,3 +111,12 @@ OBSTACLE_HZ: float = _get("GCS_OBSTACLE_HZ", 10.0, float)
 OBSTACLE_CONFIRM: str = _get("GCS_OBSTACLE_CONFIRM", "1/1")  # 1/1 = off
 OBSTACLE_HOLD: int = _get("GCS_OBSTACLE_HOLD", 0, _int)  # runs
 OBSTACLE_GATE: float = _get("GCS_OBSTACLE_GATE", 0.3, float)  # metres, + 2x depth error
+## too-close alarm: a polytope (margin included) within this of the camera, 0 = off
+OBSTACLE_TOO_CLOSE: float = _get("GCS_OBSTACLE_TOO_CLOSE", 1.0, float)  # metres
+OBSTACLE_BODY_RADIUS: float = _get("GCS_OBSTACLE_BODY_RADIUS", 0.0, float)  # metres, vehicle size
+## dev views, each turns on the obstacle stage: bird's-eye panel (works headless), Open3D window
+OBSTACLE_TOP_DOWN: bool = _get("GCS_OBSTACLE_TOP_DOWN", False, _bool)
+OBSTACLE_3D: bool = _get("GCS_OBSTACLE_3D", False, _bool)  # needs a display; skipped headless
+## window sizes: the top-down view gets its own square window (px) when there's a display
+OBSTACLE_TOP_DOWN_PX: int = _get("GCS_OBSTACLE_TOP_DOWN_PX", 640, _int)
+OBSTACLE_3D_SIZE: str = _get("GCS_OBSTACLE_3D_SIZE", "1280x800")  # WxH
