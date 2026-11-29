@@ -36,11 +36,14 @@ class PipelineConfig:
     remove_floor: bool = True
     floor_threshold: float = 0.02
     floor_threshold_per_z2: float = 0.0
-    cluster_method: str = "dbscan"
+    cluster_method: str = "euclidean"
     eps: float = 0.06
     min_points: int = 10
     algorithms: tuple = DEFAULT_ALGORITHMS
     margin: float = 0.0
+
+    floor_up: tuple[float, float, float] = (0.0, -1.0, 0.0)
+    floor_max_tilt_deg: float = 30.0
 
     def __post_init__(self):
         if not 0 < self.min_range < self.max_range:
@@ -109,7 +112,11 @@ def run_pipeline(frame, config=None):
         with _timed(timings, "floor"):
             try:
                 floor = fit_floor_plane(
-                    points, config.floor_threshold, config.floor_threshold_per_z2
+                    points,
+                    config.floor_threshold,
+                    config.floor_threshold_per_z2,
+                    max_tilt_deg=config.floor_max_tilt_deg,
+                    up=config.floor_up,
                 )
                 above = split_by_plane(
                     points, floor, config.floor_threshold, config.floor_threshold_per_z2
