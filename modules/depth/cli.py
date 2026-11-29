@@ -22,6 +22,7 @@ from pathlib import Path
 
 import cv2 as cv
 import numpy as np
+from polytope3d.io import save_frame
 
 from .. import config, obstacles
 from ..rectify import DEFAULT_CALIB, Rectification, Rectifier
@@ -123,6 +124,9 @@ def run_images(args, matcher: StereoMatcher) -> None:
         r = Rectifier.from_file(args.calib, args.alpha).at(left.shape[::-1])
         left, right = r.rectify(left, right)
     disp, ms = timed(matcher, left, right)
+    if args.record is not None and r is not None:
+        rec = obstacles.to_depth_frame(disp, r, edge_px=0.0, stride=1)
+        save_frame(args.record / f"{args.images[0].stem}.npz", rec)    
     log.info("%s: %.0f ms, %.0f%% valid, disparity %.1f..%.1f px", matcher.name, ms,
              100 * np.isfinite(disp).mean(), np.nanmin(disp), np.nanmax(disp))
     view = render(left, disp, matcher, ms, r)
@@ -173,6 +177,11 @@ def run_live(args, matcher: StereoMatcher) -> None:
                     ## rows lost in transit were interpolated; leave their depth unknown
                     missing = r.rectify_missing(pair.left.missing, pair.right.missing)
                     disp, ms = timed(matcher, left, right, missing)
+                    if args.record is not None:
+                        rec = obstacles.to_depth_frame(
+                            disp, r, pair.frame_id, pair.left.t_capture_us, edge_px=0.0, stride=1
+                        )
+                        save_frame(args.record / f"{pair.frame_id:06d}.npz", rec)
                     times.append(ms)
                     view = render(left, disp, matcher, ms, r)
                     if args.obstacles:
@@ -240,8 +249,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default=config.HOST)
     parser.add_argument("--source", default=config.SOURCE, help="only accept chunks from this IP")
     parser.add_argument("--headless", action="store_true", help="no window: log, and write --snapshot")
-    parser.add_argument("--snapshot", type=Path, default=DEFAULT_SNAPSHOT,
-                        help=f"output image: headless (every 5 s) or --images (default {DEFAULT_SNAPSHOT})")
+    parser.add_argument("--snapshot", type=Path, default=DEFAULT_SNAPSHOT, help=f"output image: headless (every 5 s) or --images (default {DEFAULT_SNAPSHOT})")
+    parser.add_argument("--record", type=Path,help="save each frame as a full-res DepthFrame .npz in this folder for offline tuning",)
     parser.add_argument("--scale", type=int, default=2, help="window: preview magnification")
     parser.add_argument("--obstacles", action="store_true",
                         help="also fit obstacle polytopes (polytope3d) and outline them")
