@@ -4,6 +4,7 @@
 
 Same as `python -m modules.depth`; see --help for every option.
 """
+
 from modules.depth.cli import main
 
 if __name__ == "__main__":

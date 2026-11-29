@@ -3,6 +3,7 @@
 A cost volume C has shape (H, W, D): C[y, x, d] is the cost of matching left
 pixel (x, y) with right pixel (x - d, y). Lower is better.
 """
+
 import cv2 as cv
 import numpy as np
 
@@ -13,7 +14,7 @@ def right_view(C: np.ndarray, fill) -> np.ndarray:
     _, W, D = C.shape
     Cr = np.full_like(C, fill)
     for d in range(D):
-        Cr[:, :W - d, d] = C[:, d:, d]
+        Cr[:, : W - d, d] = C[:, d:, d]
     return Cr
 
 
@@ -40,8 +41,12 @@ def winner_takes_all(C: np.ndarray, uniqueness: float = 0.0, subpixel: bool = Tr
 
     if subpixel:
         inner = (best > 0) & (best < D - 1)
-        lo = np.take_along_axis(C, np.clip(best - 1, 0, D - 1)[..., None], axis=2)[..., 0].astype(np.float32)
-        hi = np.take_along_axis(C, np.clip(best + 1, 0, D - 1)[..., None], axis=2)[..., 0].astype(np.float32)
+        lo = np.take_along_axis(C, np.clip(best - 1, 0, D - 1)[..., None], axis=2)[..., 0].astype(
+            np.float32
+        )
+        hi = np.take_along_axis(C, np.clip(best + 1, 0, D - 1)[..., None], axis=2)[..., 0].astype(
+            np.float32
+        )
         with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
             denom = lo - 2 * c0 + hi
             offset = (lo - hi) / (2 * denom)

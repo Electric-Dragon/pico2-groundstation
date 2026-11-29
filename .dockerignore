@@ -5,3 +5,6 @@ data/
 __pycache__/
 *.pyc
 .DS_Store
+scratch/
+.pytest_cache/
+.ruff_cache/

@@ -13,6 +13,7 @@ Each algorithm lives in its own module and implements StereoMatcher:
 
 Run `python -m modules.depth --help` for the live viewer.
 """
+
 import importlib
 
 import numpy as np
@@ -38,7 +39,9 @@ def create(name: str = config.DEPTH_ALGO, **params) -> StereoMatcher:
     try:
         module, cls = ALGORITHMS[name]
     except KeyError:
-        raise ValueError(f"unknown depth algorithm {name!r}; choose from {', '.join(ALGORITHMS)}") from None
+        raise ValueError(
+            f"unknown depth algorithm {name!r}; choose from {', '.join(ALGORITHMS)}"
+        ) from None
     return getattr(importlib.import_module(f".{module}", __name__), cls)(**params)
 
 

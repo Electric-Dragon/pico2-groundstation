@@ -36,8 +36,16 @@ from .depth import depth_mm
 from .rectify import Rectification
 
 __all__ = [
-    "FITTERS", "ObstacleTracker", "depth_error_m", "draw", "inflate", "pipeline_config",
-    "remove_flying_pixels", "run_pipeline", "summary", "to_depth_frame",
+    "FITTERS",
+    "ObstacleTracker",
+    "depth_error_m",
+    "draw",
+    "inflate",
+    "pipeline_config",
+    "remove_flying_pixels",
+    "run_pipeline",
+    "summary",
+    "to_depth_frame",
 ]
 
 ## Names accepted by --obstacle-algo / GCS_OBSTACLE_ALGO.
@@ -50,12 +58,18 @@ COLORS = [(0, 0, 255), (255, 128, 0), (0, 200, 0), (0, 200, 255), (255, 0, 255),
 def intrinsics(r: Rectification, width: int, height: int) -> Intrinsics:
     P = r.P1
     return Intrinsics(
-        fx=float(P[0, 0]), fy=float(P[1, 1]), cx=float(P[0, 2]), cy=float(P[1, 2]),
-        width=width, height=height,
+        fx=float(P[0, 0]),
+        fy=float(P[1, 1]),
+        cx=float(P[0, 2]),
+        cy=float(P[1, 2]),
+        width=width,
+        height=height,
     )
 
 
-def remove_flying_pixels(disp: np.ndarray, max_step_px: float = config.OBSTACLE_EDGE_PX) -> np.ndarray:
+def remove_flying_pixels(
+    disp: np.ndarray, max_step_px: float = config.OBSTACLE_EDGE_PX
+) -> np.ndarray:
     """Copy of `disp` with NaN wherever a pixel's disparity differs from one of its 8
     neighbours' by more than max_step_px. Depth edges get pixels with depths between the
     object and the background; in 3D they form streaks that join an obstacle to the wall
@@ -74,8 +88,12 @@ def remove_flying_pixels(disp: np.ndarray, max_step_px: float = config.OBSTACLE_
 
 
 def to_depth_frame(
-    disp: np.ndarray, r: Rectification, frame_id: int = 0, t_capture_us: int = 0,
-    edge_px: float = config.OBSTACLE_EDGE_PX, stride: int = config.OBSTACLE_STRIDE,
+    disp: np.ndarray,
+    r: Rectification,
+    frame_id: int = 0,
+    t_capture_us: int = 0,
+    edge_px: float = config.OBSTACLE_EDGE_PX,
+    stride: int = config.OBSTACLE_STRIDE,
 ) -> DepthFrame:
     """Disparity (px, NaN = no match) -> DepthFrame in metres (float32, NaN = invalid),
     with flying pixels removed (see remove_flying_pixels; edge_px=0 keeps them).
@@ -94,12 +112,17 @@ def to_depth_frame(
     if stride > 1:  # pixel u' of the strided image is pixel stride * u' of the full one
         k = replace(k, fx=k.fx / stride, fy=k.fy / stride, cx=k.cx / stride, cy=k.cy / stride)
     return DepthFrame(
-        depth, k, frame_id=frame_id, timestamp=t_capture_us / 1e6, rig_id="pico-stereo",
+        depth,
+        k,
+        frame_id=frame_id,
+        timestamp=t_capture_us / 1e6,
+        rig_id="pico-stereo",
     )
 
 
 def pipeline_config(
-    algo: str = config.OBSTACLE_ALGO, max_range: float = config.OBSTACLE_MAX_RANGE,
+    algo: str = config.OBSTACLE_ALGO,
+    max_range: float = config.OBSTACLE_MAX_RANGE,
     remove_floor: bool = config.OBSTACLE_FLOOR,
 ) -> PipelineConfig:
     """Pipeline settings for live stereo: one fitter, outlier statistics normalized by
@@ -118,7 +141,9 @@ def pipeline_config(
     )
 
 
-def depth_error_m(z: float, r: Rectification, disp_err_px: float = config.OBSTACLE_DISP_ERR) -> float:
+def depth_error_m(
+    z: float, r: Rectification, disp_err_px: float = config.OBSTACLE_DISP_ERR
+) -> float:
     """Depth error at distance z (m) for a disparity error of disp_err_px:
     dZ = Z² * dd / (f * B). For this kind of rig it is millimetres at 0.5 m but
     tens of centimetres at 3-4 m."""
@@ -131,8 +156,11 @@ def centre_m(obstacle) -> np.ndarray:
 
 
 def inflate(
-    result: PipelineResult, r: Rectification, margin: float = config.OBSTACLE_MARGIN,
-    disp_err_px: float = config.OBSTACLE_DISP_ERR, max_margin: float = config.OBSTACLE_MAX_MARGIN,
+    result: PipelineResult,
+    r: Rectification,
+    margin: float = config.OBSTACLE_MARGIN,
+    disp_err_px: float = config.OBSTACLE_DISP_ERR,
+    max_margin: float = config.OBSTACLE_MAX_MARGIN,
 ) -> PipelineResult:
     """Copy of `result` with every polytope grown by margin + depth error at the obstacle's
     median Z, capped at max_margin. The error is mostly along the viewing ray, so growing
@@ -185,8 +213,13 @@ class ObstacleTracker:
         """False for confirm 1/1 with hold 0, where update() changes nothing but the ids."""
         return (self.n, self.m, self.hold) != (1, 1, 0)
 
-    def __init__(self, confirm: str = config.OBSTACLE_CONFIRM, hold: int = config.OBSTACLE_HOLD,
-                 gate: float = config.OBSTACLE_GATE, disp_err_px: float = config.OBSTACLE_DISP_ERR):
+    def __init__(
+        self,
+        confirm: str = config.OBSTACLE_CONFIRM,
+        hold: int = config.OBSTACLE_HOLD,
+        gate: float = config.OBSTACLE_GATE,
+        disp_err_px: float = config.OBSTACLE_DISP_ERR,
+    ):
         self.n, self.m = parse_confirm(confirm)
         if hold < 0 or gate <= 0:
             raise ValueError(f"need hold >= 0 and gate > 0, got {hold} and {gate}")
@@ -252,7 +285,9 @@ def summary(result: PipelineResult) -> str:
     dists = " ".join(f"{z:.2f}" for z in near[:5]) + (" ..." if len(near) > 5 else "")
     text = f"{len(result.obstacles)} obstacles" + (f" (nearest m: {dists})" if near else "")
     if "detected" in result.counts:
-        text += f", {result.counts['detected']} detected this frame, {result.counts['tracks']} tracks"
+        text += (
+            f", {result.counts['detected']} detected this frame, {result.counts['tracks']} tracks"
+        )
     if result.floor is not None or "floor" in result.timings_ms:
         text += f", floor {'found' if result.floor is not None else 'not found'}"
     return text + f", {total_ms(result):.0f} ms"

@@ -10,6 +10,7 @@ intensity cost does not. Steps:
   3. winner-takes-all with uniqueness check and subpixel parabola
   4. left/right consistency check, then speckle removal
 """
+
 import numpy as np
 
 from .. import config
@@ -39,16 +40,18 @@ def census(img: np.ndarray, window: tuple[int, int]) -> np.ndarray:
         for dx in range(w):
             if dy == ry and dx == rx:
                 continue
-            code = (code << np.uint64(1)) | (padded[dy:dy + H, dx:dx + W] < img)
+            code = (code << np.uint64(1)) | (padded[dy : dy + H, dx : dx + W] < img)
     return code
 
 
-def census_costs(left: np.ndarray, right: np.ndarray, D: int, window: tuple[int, int]) -> np.ndarray:
+def census_costs(
+    left: np.ndarray, right: np.ndarray, D: int, window: tuple[int, int]
+) -> np.ndarray:
     cl, cr = census(left, window), census(right, window)
     H, W = left.shape
     C = np.full((H, W, D), window[0] * window[1] - 1, np.uint8)  # max distance where x - d < 0
     for d in range(D):
-        C[:, d:, d] = np.bitwise_count(cl[:, d:] ^ cr[:, :W - d])
+        C[:, d:, d] = np.bitwise_count(cl[:, d:] ^ cr[:, : W - d])
     return C
 
 
@@ -94,13 +97,21 @@ def _sweep(c: np.ndarray, s: np.ndarray, dx: int, P1: int, P2: int) -> None:
 class CensusSGM(StereoMatcher):
     """window: census window "WxH" (W*H - 1 <= 64 bits). P1/P2: SGM penalties in
     Hamming-distance units. paths: 4 is roughly twice as fast as 8."""
+
     name = "census-sgm"
 
-    def __init__(self, num_disparities: int = config.NUM_DISPARITIES,
-                 window: str = config.CENSUS_WINDOW, P1: int = config.SGM_P1,
-                 P2: int = config.SGM_P2, paths: int = config.SGM_PATHS,
-                 uniqueness: float = 5, lr_max_diff: float = 1,
-                 speckle_size: int = 100, speckle_range: float = 2):
+    def __init__(
+        self,
+        num_disparities: int = config.NUM_DISPARITIES,
+        window: str = config.CENSUS_WINDOW,
+        P1: int = config.SGM_P1,
+        P2: int = config.SGM_P2,
+        paths: int = config.SGM_PATHS,
+        uniqueness: float = 5,
+        lr_max_diff: float = 1,
+        speckle_size: int = 100,
+        speckle_range: float = 2,
+    ):
         super().__init__(num_disparities)
         self.window = parse_window(window)
         if not 0 < P1 < P2:
@@ -121,5 +132,5 @@ class CensusSGM(StereoMatcher):
         ## Left of x = D not every disparity is reachable (x - d < 0), so a near surface
         ## there matches a wrong, smaller d and shows up as a far one. Blank the strip,
         ## as SGBM does.
-        disp[:, :self.num_disparities] = np.nan
+        disp[:, : self.num_disparities] = np.nan
         return remove_speckles(disp, self.speckle_size, self.speckle_range)

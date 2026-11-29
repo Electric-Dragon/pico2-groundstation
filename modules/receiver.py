@@ -165,7 +165,11 @@ def main() -> None:
 
                 now = time.monotonic()
                 if now - last >= 1.0:
-                    size = f"{latest.left.image.shape[1]}x{latest.left.image.shape[0]}" if latest else "-"
+                    size = (
+                        f"{latest.left.image.shape[1]}x{latest.left.image.shape[0]}"
+                        if latest
+                        else "-"
+                    )
                     skew = f"{latest.skew_us}us" if latest else "-"
                     fps = count / (now - last)
                     log.info(
