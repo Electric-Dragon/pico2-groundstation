@@ -36,10 +36,14 @@ def voxel_downsample(points, voxel_size):
     return (sums / counts[:, None]).astype(np.float32)
 
 
-def remove_statistical_outliers(points, k=16, std_ratio=2.0):
+def remove_statistical_outliers(points, k=16, std_ratio=2.0, range_normalized=False):
     """Drop points whose mean distance to their k nearest neighbours is unusually large.
 
     A point is removed if that mean distance exceeds (global mean + std_ratio * global std).
+    With range_normalized, each mean distance is divided by the point's distance from the
+    camera (the origin) first. Use it for depth-camera clouds: a pixel's footprint, and so
+    the normal spacing between neighbours, grows with range, and without it far points are
+    removed as outliers while near outliers survive.
     """
     if k < 1 or std_ratio <= 0:
         raise ValueError("k must be >= 1 and std_ratio > 0")
@@ -47,6 +51,8 @@ def remove_statistical_outliers(points, k=16, std_ratio=2.0):
         return points
     dist, _ = cKDTree(points).query(points, k=k + 1)
     mean_dist = dist[:, 1:].mean(axis=1)
+    if range_normalized:
+        mean_dist = mean_dist / np.maximum(np.linalg.norm(points, axis=1), 1e-6)
     limit = mean_dist.mean() + std_ratio * mean_dist.std()
     return points[mean_dist <= limit]
 

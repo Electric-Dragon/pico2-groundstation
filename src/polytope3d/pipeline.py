@@ -32,6 +32,8 @@ class PipelineConfig:
     voxel_size: float = 0.03
     outlier_k: int = 16
     outlier_std_ratio: float = 2.0
+    outlier_range_normalized: bool = False
+    remove_floor: bool = True
     floor_threshold: float = 0.02
     floor_threshold_per_z2: float = 0.0
     cluster_method: str = "euclidean"
@@ -89,7 +91,8 @@ def _fit(name, points, obstacle_id):
 def run_pipeline(frame, config=None):
     """Run every stage on one DepthFrame. A stage that cannot proceed adds a warning; it does
     not stop the run. In particular, if no floor is found, all points are treated as obstacle
-    candidates and a warning is recorded."""
+    candidates and a warning is recorded. With config.remove_floor False the floor stage is
+    skipped: floor is None, every point is an obstacle candidate and nothing is warned."""
     config = config or PipelineConfig()
     timings, counts, warnings = {}, {}, []
 
@@ -100,19 +103,24 @@ def run_pipeline(frame, config=None):
         warnings.append("too few valid points in range")
         return PipelineResult(None, [], timings, counts, warnings)
 
-    with _timed(timings, "floor"):
-        try:
-            floor = fit_floor_plane(points, config.floor_threshold, config.floor_threshold_per_z2)
-            above = split_by_plane(
-                points, floor, config.floor_threshold, config.floor_threshold_per_z2
-            )[0]
-        except ValueError as exc:
-            floor, above = None, points
-            warnings.append(f"no floor plane ({exc}); all points treated as obstacle candidates")
+    if not config.remove_floor:
+        floor, above = None, points
+    else:
+        with _timed(timings, "floor"):
+            try:
+                floor = fit_floor_plane(points, config.floor_threshold, config.floor_threshold_per_z2)
+                above = split_by_plane(
+                    points, floor, config.floor_threshold, config.floor_threshold_per_z2
+                )[0]
+            except ValueError as exc:
+                floor, above = None, points
+                warnings.append(f"no floor plane ({exc}); all points treated as obstacle candidates")
     counts["above_floor"] = len(above)
 
     with _timed(timings, "outliers"):
-        above = remove_statistical_outliers(above, config.outlier_k, config.outlier_std_ratio)
+        above = remove_statistical_outliers(
+            above, config.outlier_k, config.outlier_std_ratio, config.outlier_range_normalized
+        )
     counts["after_outliers"] = len(above)
 
     with _timed(timings, "downsample"):

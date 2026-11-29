@@ -13,12 +13,13 @@ import socket
 import sys
 import threading
 import time
+from dataclasses import replace
 from typing import Self
 
 import numpy as np
 
 from . import config
-from .assembler import StereoAssembler, StereoPair
+from .assembler import Stats, StereoAssembler, StereoPair
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +29,18 @@ def no_display() -> bool:
     return sys.platform.startswith("linux") and not (
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     )
+
+
+def link_report(now: Stats, prev: Stats, dt: float) -> str:
+    """Chunk rate and frame loss between two Stats snapshots. The missing-row share tells a
+    few lost chunks per frame (low %) apart from the link dropping out (high %). Frames
+    that lost every chunk are never seen and don't count."""
+    lost = now.incomplete - prev.incomplete
+    text = f"{(now.chunks - prev.chunks) / dt:.0f} chunks/s  {lost} frames incomplete"
+    if lost:
+        rows = now.incomplete_rows - prev.incomplete_rows
+        text += f" ({(now.missing_rows - prev.missing_rows) / rows:.0%} of their rows missing)"
+    return text
 
 
 class Receiver:
@@ -127,6 +140,7 @@ def main() -> None:
 
     with Receiver(args.port, args.host, args.source) as rx:
         count, last, latest, fps = 0, time.monotonic(), None, 0.0
+        prev = replace(rx.asm.stats)
         try:
             while True:
                 pair = rx.get(timeout=0.1)
@@ -146,15 +160,17 @@ def main() -> None:
                 if now - last >= 1.0:
                     size = f"{latest.left.image.shape[1]}x{latest.left.image.shape[0]}" if latest else "-"
                     skew = f"{latest.skew_us}us" if latest else "-"
+                    fps = count / (now - last)
                     log.info(
                         "%.1f pairs/s  size %s  skew %s  consumer-dropped %d  %s",
-                        count / (now - last),
+                        fps,
                         size,
                         skew,
                         rx.dropped,
                         rx.asm.stats,
                     )
-                    count, last = 0, now
+                    log.info("link: %s", link_report(rx.asm.stats, prev, now - last))
+                    count, last, prev = 0, now, replace(rx.asm.stats)
         except KeyboardInterrupt:
             pass
 

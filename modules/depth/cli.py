@@ -16,6 +16,8 @@ import logging
 import signal
 import sys
 import time
+from collections import deque
+from dataclasses import replace
 from pathlib import Path
 
 import cv2 as cv
@@ -56,10 +58,32 @@ def render(left: np.ndarray, disp: np.ndarray, matcher: StereoMatcher, ms: float
         lines.append(f"centre d={d_c:.1f} px" + (
             f"  {depth_mm(np.array([d_c]), r.focal_px, r.baseline_mm)[0] / 1000:.2f} m" if r and d_c > 0 else ""))
     for i, text in enumerate(lines):
-        org = (6, 16 + 16 * i)
-        cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv.LINE_AA)
-        cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv.LINE_AA)
+        put_label(view, text, (6, 16 + 16 * i))
     return view
+
+
+def put_label(view: np.ndarray, text: str, org: tuple[int, int],
+              color: tuple[int, int, int] = (255, 255, 255)) -> None:
+    cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv.LINE_AA)
+    cv.putText(view, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv.LINE_AA)
+
+
+FPS_WINDOW_S = 2.0  # pairs/s on screen is averaged over this long
+STALL_S = 1.0  # no pair for this long shows a stall warning instead
+
+
+def with_rate(view: np.ndarray, arrivals: deque[float], now: float) -> np.ndarray:
+    """Copy of view with the live pairs/s (or how long the stream has stalled) bottom-left.
+    Redrawn every loop, so it keeps counting while no frames arrive."""
+    while len(arrivals) > 1 and now - arrivals[0] > FPS_WINDOW_S:
+        arrivals.popleft()  # keeps the newest, so a stall can say how long it has lasted
+    shown = view.copy()
+    org = (6, view.shape[0] - 8)
+    if arrivals and now - arrivals[-1] < STALL_S:
+        put_label(shown, f"{len(arrivals) / FPS_WINDOW_S:.1f} fps", org)
+    elif arrivals:
+        put_label(shown, f"no frames for {now - arrivals[-1]:.0f} s", org, (0, 0, 255))
+    return shown
 
 
 def timed(matcher: StereoMatcher, left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, float]:
@@ -68,13 +92,22 @@ def timed(matcher: StereoMatcher, left: np.ndarray, right: np.ndarray) -> tuple[
     return disp, (time.perf_counter() - t0) * 1000
 
 
-def add_obstacles(view: np.ndarray, disp: np.ndarray, r: Rectification, args,
-                  frame_id: int = 0, t_capture_us: int = 0):
-    """Run polytope3d on this frame's depth and draw the result into `view`."""
-    frame = obstacles.to_depth_frame(disp, r, frame_id, t_capture_us)
+def find_obstacles(disp: np.ndarray, r: Rectification, args, frame_id: int = 0,
+                   t_capture_us: int = 0, tracker: obstacles.ObstacleTracker | None = None):
+    """Run polytope3d on this frame's depth, add the safety margin and filter through the
+    tracker (live only)."""
+    frame = obstacles.to_depth_frame(disp, r, frame_id, t_capture_us, args.edge_px, args.stride)
     result = obstacles.run_pipeline(frame, args.pipeline)
-    obstacles.draw(view, result, frame.intrinsics, args.obstacle_algo)
+    result = obstacles.inflate(result, r, args.obstacle_margin, args.disp_err,
+                               config.OBSTACLE_MAX_MARGIN)
+    if tracker is not None:
+        result = tracker.update(result, r)
     return result
+
+
+def draw_obstacles(view: np.ndarray, result, r: Rectification, shape, args) -> None:
+    h, w = shape  # draw on the full-size image, whatever stride the pipeline used
+    obstacles.draw(view, result, obstacles.intrinsics(r, w, h), args.obstacle_algo)
 
 
 def run_images(args, matcher: StereoMatcher) -> None:
@@ -95,7 +128,8 @@ def run_images(args, matcher: StereoMatcher) -> None:
     if args.obstacles:
         if r is None:
             sys.exit("--obstacles needs the calibration for distances: drop --rectified")
-        result = add_obstacles(view, disp, r, args)
+        result = find_obstacles(disp, r, args)
+        draw_obstacles(view, result, r, disp.shape, args)
         log.info("obstacles: %s", obstacles.summary(result))
     args.snapshot.parent.mkdir(parents=True, exist_ok=True)
     cv.imwrite(str(args.snapshot), view)
@@ -103,7 +137,7 @@ def run_images(args, matcher: StereoMatcher) -> None:
 
 
 def run_live(args, matcher: StereoMatcher) -> None:
-    from ..receiver import Receiver, no_display
+    from ..receiver import Receiver, link_report, no_display
 
     if not args.calib.exists():
         sys.exit(f"{args.calib} not found: run `calibrate capture` and `calibrate solve` first")
@@ -112,26 +146,45 @@ def run_live(args, matcher: StereoMatcher) -> None:
     if headless:
         args.snapshot.parent.mkdir(parents=True, exist_ok=True)
 
+    tracker = None
+    if args.obstacles:
+        tracker = obstacles.ObstacleTracker(args.obstacle_confirm, args.obstacle_hold,
+                                            config.OBSTACLE_GATE, args.disp_err)
+        if not tracker.active:
+            tracker = None
+    ## The obstacle stage runs at most args.obstacle_hz times a second, on the newest pair;
+    ## frames in between show the last result.
+    min_gap = 1 / args.obstacle_hz
     count, times, view, result = 0, [], None, None
+    obs_runs, obs_times, last_obs = 0, [], -np.inf
     last_log = time.monotonic()
+    arrivals: deque[float] = deque()
     try:
         with Receiver(args.port, args.host, args.source) as rx:
+            prev_stats = replace(rx.asm.stats)
             while True:
                 pair = rx.get(timeout=0.1)
                 if pair is not None:
                     count += 1
+                    arrivals.append(time.monotonic())
                     r = rect.at(pair.left.image.shape[::-1])
                     left, right = r.rectify(pair.left.image, pair.right.image)
                     disp, ms = timed(matcher, left, right)
                     times.append(ms)
                     view = render(left, disp, matcher, ms, r)
                     if args.obstacles:
-                        result = add_obstacles(view, disp, r, args, pair.frame_id,
-                                               pair.left.t_capture_us)
-                    if not headless:
-                        cv.imshow(WINDOW, cv.resize(view, None, fx=args.scale, fy=args.scale,
-                                                    interpolation=cv.INTER_NEAREST))
+                        if time.monotonic() - last_obs >= min_gap:
+                            last_obs = time.monotonic()
+                            result = find_obstacles(disp, r, args, pair.frame_id,
+                                                    pair.left.t_capture_us, tracker)
+                            obs_runs += 1
+                            obs_times.append((time.monotonic() - last_obs) * 1000)
+                        draw_obstacles(view, result, r, disp.shape, args)
 
+                if not headless and view is not None:
+                    cv.imshow(WINDOW, cv.resize(with_rate(view, arrivals, time.monotonic()),
+                                                None, fx=args.scale, fy=args.scale,
+                                                interpolation=cv.INTER_NEAREST))
                 if not headless:
                     key = cv.waitKey(1) & 0xFF
                     if key == ord("q") or (view is not None and cv.getWindowProperty(WINDOW, cv.WND_PROP_VISIBLE) < 1):
@@ -142,11 +195,19 @@ def run_live(args, matcher: StereoMatcher) -> None:
                     match = f"match {np.mean(times):.0f} ms" if times else ""
                     log.info("%.1f pairs/s  %s  consumer-dropped %d  %s",
                              count / (now - last_log), match, rx.dropped, rx.asm.stats)
+                    log.info("link: %s", link_report(rx.asm.stats, prev_stats, now - last_log))
+                    prev_stats = replace(rx.asm.stats)
                     if result is not None:
-                        log.info("obstacles: %s", obstacles.summary(result))
+                        hz = obs_runs / (now - last_log)
+                        log.info("obstacles: %.1f Hz, %.0f ms each: %s", hz,
+                                 np.mean(obs_times) if obs_times else 0, obstacles.summary(result))
+                        if hz < 1:
+                            log.warning("obstacle stage below 1 Hz (%.1f Hz at %.1f pairs/s)",
+                                        hz, count / (now - last_log))
                     if headless and view is not None:
-                        cv.imwrite(str(args.snapshot), view)
+                        cv.imwrite(str(args.snapshot), with_rate(view, arrivals, now))
                     count, times, last_log = 0, [], now
+                    obs_runs, obs_times = 0, []
     except KeyboardInterrupt:
         pass
     if not headless:
@@ -185,6 +246,28 @@ def main(argv: list[str] | None = None) -> None:
                         help=f"polytope fitter for --obstacles (default {config.OBSTACLE_ALGO})")
     parser.add_argument("--max-range", type=float, default=config.OBSTACLE_MAX_RANGE,
                         help=f"--obstacles: ignore depth beyond this, m (default {config.OBSTACLE_MAX_RANGE})")
+    parser.add_argument("--edge-px", type=float, default=config.OBSTACLE_EDGE_PX,
+                        help="--obstacles: drop pixels whose disparity jumps by more than this "
+                        f"from a neighbour (flying pixels; 0 = off, default {config.OBSTACLE_EDGE_PX:g})")
+    parser.add_argument("--obstacle-margin", type=float, default=config.OBSTACLE_MARGIN,
+                        help=f"--obstacles: base safety margin, m (default {config.OBSTACLE_MARGIN:g})")
+    parser.add_argument("--disp-err", type=float, default=config.OBSTACLE_DISP_ERR,
+                        help="--obstacles: disparity error (px) whose depth error, growing with Z², "
+                        f"is added to the margin (default {config.OBSTACLE_DISP_ERR:g})")
+    parser.add_argument("--floor", action=argparse.BooleanOptionalAction, default=config.OBSTACLE_FLOOR,
+                        help="--obstacles: remove a fitted floor plane first; off for a drone, where "
+                        f"the floor may be out of view (default {config.OBSTACLE_FLOOR})")
+    parser.add_argument("--stride", type=int, default=config.OBSTACLE_STRIDE,
+                        help="--obstacles: use every Nth depth pixel each way for the point cloud "
+                        f"(default {config.OBSTACLE_STRIDE})")
+    parser.add_argument("--obstacle-hz", type=float, default=config.OBSTACLE_HZ,
+                        help=f"--obstacles, live: run at most this often (default {config.OBSTACLE_HZ:g})")
+    parser.add_argument("--obstacle-confirm", default=config.OBSTACLE_CONFIRM, metavar="N/M",
+                        help="--obstacles, live: report an obstacle once seen in N of the last M "
+                        f"runs; 1/1 = off (default {config.OBSTACLE_CONFIRM})")
+    parser.add_argument("--obstacle-hold", type=int, default=config.OBSTACLE_HOLD,
+                        help="--obstacles, live: keep a reported obstacle this many missed runs "
+                        f"(default {config.OBSTACLE_HOLD})")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ## `docker stop` sends SIGTERM, which PID 1 otherwise ignores.
@@ -199,10 +282,14 @@ def main(argv: list[str] | None = None) -> None:
     log.info("depth algorithm: %r", matcher)
     if args.obstacles:
         try:
-            args.pipeline = obstacles.pipeline_config(args.obstacle_algo, args.max_range)
+            args.pipeline = obstacles.pipeline_config(args.obstacle_algo, args.max_range, args.floor)
+            obstacles.parse_confirm(args.obstacle_confirm)
+            if args.stride < 1 or args.obstacle_hz <= 0:
+                raise ValueError("--stride must be >= 1 and --obstacle-hz > 0")
         except ValueError as e:
             sys.exit(f"--obstacles: {e}")
-        log.info("obstacles: %s, max range %.1f m", args.obstacle_algo, args.max_range)
+        log.info("obstacles: %s, max range %.1f m, floor removal %s, stride %d",
+                 args.obstacle_algo, args.max_range, "on" if args.floor else "off", args.stride)
     if args.images:
         run_images(args, matcher)
     else:

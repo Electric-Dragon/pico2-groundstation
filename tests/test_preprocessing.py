@@ -44,6 +44,22 @@ def test_statistical_outliers_removed():
     assert len(out) <= 1000 and out.max() <= 1.0 + 1e-6 and out.min() >= -1e-6
 
 
+def test_range_normalized_outliers_keep_sparse_far_surface():
+    """A depth camera samples a far wall more sparsely than a near one. Plain statistics
+    remove the far wall; range-normalized statistics keep it and still drop a stray point."""
+    near = np.stack(np.meshgrid(np.arange(30), np.arange(30), [0]), -1).reshape(-1, 3) * 0.01
+    far = np.stack(np.meshgrid(np.arange(10), np.arange(10), [0]), -1).reshape(-1, 3) * 0.04
+    near, far = near + [0, 0, 1.0], far + [0, 0, 4.0]  # spacing 1 cm at 1 m, 4 cm at 4 m
+    stray = np.array([[0.15, 0.15, 1.5]])
+    pts = np.vstack([near, far, stray]).astype(np.float32)
+
+    plain = remove_statistical_outliers(pts, k=8)
+    assert (plain[:, 2] > 3).sum() < len(far)
+    normed = remove_statistical_outliers(pts, k=8, range_normalized=True)
+    assert (normed[:, 2] > 3).sum() == len(far)
+    assert not np.any(np.isclose(normed[:, 2], 1.5))
+
+
 def test_floor_plane_on_clean_scene(scene_frame):
     pts = depth_to_points(scene_frame)
     plane = fit_floor_plane(pts)

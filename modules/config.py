@@ -81,3 +81,20 @@ if CAM_LEFT == CAM_RIGHT:
 ## ---- obstacles (polytope3d on live depth, `modules.depth --obstacles`) ----
 OBSTACLE_ALGO: str = _get("GCS_OBSTACLE_ALGO", "aabb")  # aabb|obb|kdop14|kdop26|hull|hull_simple|split_obb
 OBSTACLE_MAX_RANGE: float = _get("GCS_OBSTACLE_MAX_RANGE", 4.0, float)  # metres; stereo error grows with Z²
+## drop pixels whose disparity differs from a neighbour's by more than this (px), 0 = off
+OBSTACLE_EDGE_PX: float = _get("GCS_OBSTACLE_EDGE_PX", 2.0, float)
+## inflate each polytope by margin + depth error at its median Z (disp_err px of disparity), capped
+OBSTACLE_MARGIN: float = _get("GCS_OBSTACLE_MARGIN", 0.05, float)  # metres
+OBSTACLE_DISP_ERR: float = _get("GCS_OBSTACLE_DISP_ERR", 0.5, float)  # px; 0 = constant margin
+OBSTACLE_MAX_MARGIN: float = _get("GCS_OBSTACLE_MAX_MARGIN", 0.5, float)  # metres
+## remove a fitted floor plane (ground robot); off for a drone, where the ground is an obstacle
+OBSTACLE_FLOOR: bool = _get("GCS_OBSTACLE_FLOOR", False, _bool)
+## use every Nth depth pixel in each direction for the point cloud (speed), 1 = all
+OBSTACLE_STRIDE: int = _get("GCS_OBSTACLE_STRIDE", 2, _int)
+## live: run the obstacle stage at most this often (it is skipped on frames in between)
+OBSTACLE_HZ: float = _get("GCS_OBSTACLE_HZ", 10.0, float)
+## live tracking: report an obstacle once seen in N of the last M runs, keep it HOLD runs.
+## Off by default: there is no pose, so it adds latency and holds obstacles where they were.
+OBSTACLE_CONFIRM: str = _get("GCS_OBSTACLE_CONFIRM", "1/1")  # 1/1 = off
+OBSTACLE_HOLD: int = _get("GCS_OBSTACLE_HOLD", 0, _int)  # runs
+OBSTACLE_GATE: float = _get("GCS_OBSTACLE_GATE", 0.3, float)  # metres, + 2x depth error

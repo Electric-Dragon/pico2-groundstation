@@ -118,7 +118,11 @@ uv run python -m modules.receiver --show
 
 `incomplete` counts frames lost to dropped chunks, `unpaired` counts frames whose
 partner never arrived, and `skewed` counts pairs with a left/right timing
-mismatch (a sync problem).
+mismatch (a sync problem). The `link:` line gives chunks/s and, for frames
+that went incomplete in that interval, the share of their rows that never
+arrived: a low % means a few chunks lost per frame, a high % means the link
+dropped out. The live depth view (`main.py`) logs the same line every 5 s and
+shows fps bottom-left, or `no frames for N s` in red while the stream is stalled.
 
 **2. Capture calibration images.** A preview window shows the detected corners
 and where earlier saves had the board. Keys: `space` saves, `a` toggles
@@ -212,9 +216,29 @@ uv run main.py --obstacles --obstacle-algo hull_simple --max-range 3
 uv run main.py --obstacles --images data/calib/0000_L.png data/calib/0000_R.png
 ```
 
-`GCS_OBSTACLE_ALGO` and `GCS_OBSTACLE_MAX_RANGE` set the defaults. Floor fitting
-assumes the camera is roughly level (Y down); without a floor, everything in range
-counts as an obstacle.
+Around the generic pipeline, `modules/obstacles.py` adds filters for how stereo
+depth behaves (error grows with Z², point spacing grows with Z, edges smear):
+
+| Stage | What it does | Flag / setting (default) |
+|---|---|---|
+| Flying pixels | Before building points, drops pixels whose disparity jumps by more than N px from a neighbour. These sit between an object and its background and would join or stretch clusters. | `--edge-px` / `GCS_OBSTACLE_EDGE_PX` (2, 0 = off) |
+| Outliers | Outlier statistics are normalized by range (`PipelineConfig.outlier_range_normalized`), so sparse far surfaces aren't removed as noise. | always on for live depth |
+| Margin | Each polytope grows by a base margin plus the depth error for `--disp-err` px of disparity error at its median distance (ΔZ = Z²·Δd / f·B), capped. | `--obstacle-margin` (0.05 m), `--disp-err` (0.5 px), `GCS_OBSTACLE_MAX_MARGIN` (0.5 m) |
+| Floor | Off by default. The rig is for a drone: the floor may be out of view, RANSAC would then remove another plane (e.g. a wall), and the ground is an obstacle too. `--floor` turns it on for a ground robot. | `--floor` / `GCS_OBSTACLE_FLOOR` (false) |
+| Stride | The point cloud uses every Nth depth pixel each way (intrinsics scaled to match), N² fewer points. | `--stride` / `GCS_OBSTACLE_STRIDE` (2) |
+| Rate | Live: the obstacle stage runs at most N times per second, on the newest pair, and warns below 1 Hz. The target is 1-10 Hz. | `--obstacle-hz` / `GCS_OBSTACLE_HZ` (10) |
+| Persistence | Live only, **off by default**: report an obstacle once seen in N of the last M runs, keep it for a few missed runs. With no pose it tracks in the camera frame, so it adds latency and holds obstacles where they used to be. Only for a slow or hovering rig. | `--obstacle-confirm` (1/1 = off), `--obstacle-hold` (0), `GCS_OBSTACLE_GATE` (0.3 m) |
+
+The obstacle stage takes about 60 ms per frame at stride 2 on an M-series Mac
+(about 230 ms at stride 1), so 10 Hz has headroom. Polytopes are in the rectified
+left-camera frame (X right, Y down, Z forward). The `DepthFrame` they come from
+holds the pair's `frame_id` and capture time; a consumer that has pose data should
+use that time, not the time the result arrives.
+
+`GCS_OBSTACLE_ALGO` and `GCS_OBSTACLE_MAX_RANGE` set the defaults. With `--floor`,
+floor fitting assumes the camera is roughly level (Y down); without it, or when no
+floor is found, everything in range counts as an obstacle.
+
 The scripts run on synthetic scenes and save figures to `scratch/` (gitignored):
 
 ```bash

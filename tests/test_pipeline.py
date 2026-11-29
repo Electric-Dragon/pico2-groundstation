@@ -58,3 +58,14 @@ def test_config_validation():
         PipelineConfig(cluster_method="kmeans")
     with pytest.raises(ValueError):
         PipelineConfig(algorithms=("aabb", "magic"))
+
+
+def test_floor_stage_can_be_skipped(scene_frame):
+    """Without floor removal (e.g. a drone that may not see the floor) the floor points stay
+    in as obstacle candidates and no floor or warning is reported."""
+    with_floor = run_pipeline(scene_frame)
+    result = run_pipeline(scene_frame, PipelineConfig(remove_floor=False))
+    assert result.floor is None and result.warnings == []
+    assert "floor" not in result.timings_ms
+    assert result.counts["above_floor"] == result.counts["points"]
+    assert result.counts["above_floor"] > with_floor.counts["above_floor"]

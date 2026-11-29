@@ -47,6 +47,8 @@ class Stats:
     rejected: int = 0  # unknown cam_id, size mismatch, duplicate or stale
     pairs: int = 0
     incomplete: int = 0  # frames dropped with rows missing
+    incomplete_rows: int = 0  # total rows of those frames
+    missing_rows: int = 0  # how many of those rows never arrived
     unpaired: int = 0  # complete frames whose partner never completed
     skewed: int = 0  # pairs dropped for exceeding max_skew_us
     resets: int = 0
@@ -64,7 +66,7 @@ class _Partial:
 
     def add(self, hdr: ChunkHeader, payload: memoryview) -> None:
         rows = slice(hdr.row_start, hdr.row_start + hdr.row_count)
-        self.missing -= hdr.row_count - np.count_nonzero(self.rows[rows])
+        self.missing -= hdr.row_count - int(np.count_nonzero(self.rows[rows]))
         self.rows[rows] = True
         self.image[rows] = np.frombuffer(payload, np.uint8).reshape(hdr.row_count, hdr.width)
 
@@ -160,8 +162,10 @@ class StereoAssembler:
     def _drop(self, keep: Callable[[int, float], bool]) -> None:
         """Discard in-flight frames for which keep(frame_id, timestamp) is false."""
         for key in [k for k, p in self._partials.items() if not keep(k[1], p.first_seen)]:
-            del self._partials[key]
+            part = self._partials.pop(key)
             self.stats.incomplete += 1
+            self.stats.incomplete_rows += part.hdr.height
+            self.stats.missing_rows += part.missing
         for key in [k for k, (_, t) in self._complete.items() if not keep(k[1], t)]:
             del self._complete[key]
             self.stats.unpaired += 1
