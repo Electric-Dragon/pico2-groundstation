@@ -7,6 +7,7 @@ from polytope3d.algos.hull_simple import fit_hull_simplified
 from polytope3d.algos.kdop import fit_kdop, fit_kdop14, fit_kdop26
 from polytope3d.algos.obb import fit_obb
 from polytope3d.algos.split import fit_split
+from polytope3d.algos.vhacd import fit_vhacd
 
 ALGORITHMS = {
     "aabb": fit_aabb,
@@ -17,7 +18,7 @@ ALGORITHMS = {
     "hull_simple": fit_hull_simplified,
 }
 
-MULTI_ALGORITHMS = {"split_obb": fit_split}
+MULTI_ALGORITHMS = {"split_obb": fit_split, "vhacd": fit_vhacd}
 
 __all__ = [
     "ALGORITHMS",
@@ -30,4 +31,5 @@ __all__ = [
     "fit_kdop26",
     "fit_obb",
     "fit_split",
+    "fit_vhacd",
 ]
