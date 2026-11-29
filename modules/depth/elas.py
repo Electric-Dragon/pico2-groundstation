@@ -29,6 +29,7 @@ that differ by more than ipol_discon are left as holes (libelas fills them with
 the farther one), and filled gaps are interpolated linearly rather than with the
 mean. Other defaults are libelas's ROBOTICS setting, except mean_intensity (see ELAS).
 """
+
 import logging
 
 import cv2 as cv
@@ -42,8 +43,20 @@ from .common import lr_check, remove_speckles, right_view, winner_takes_all
 log = logging.getLogger(__name__)
 
 ## (dy, dx) taps of libelas's descriptor: 12 horizontal-gradient samples, 4 vertical.
-_DU_TAPS = [(-2, 0), (-1, -2), (-1, 0), (-1, 2), (0, -1), (0, 0), (0, 0), (0, 1),
-            (1, -2), (1, 0), (1, 2), (2, 0)]
+_DU_TAPS = [
+    (-2, 0),
+    (-1, -2),
+    (-1, 0),
+    (-1, 2),
+    (0, -1),
+    (0, 0),
+    (0, 0),
+    (0, 1),
+    (1, -2),
+    (1, 0),
+    (1, 2),
+    (2, 0),
+]
 _DV_TAPS = [(-1, 0), (0, -1), (0, 1), (1, 0)]
 _BIG = np.iinfo(np.int32).max // 4  # cost where there is no right pixel to match
 _MARGIN = 2  # descriptor radius: pixels closer to the edge than this aren't matched
@@ -56,8 +69,12 @@ def descriptors(img: np.ndarray) -> np.ndarray:
     H, W = img.shape
     pu = np.pad(du, _MARGIN, mode="edge")
     pv = np.pad(dv, _MARGIN, mode="edge")
-    taps = [pu[_MARGIN + dy:_MARGIN + dy + H, _MARGIN + dx:_MARGIN + dx + W] for dy, dx in _DU_TAPS]
-    taps += [pv[_MARGIN + dy:_MARGIN + dy + H, _MARGIN + dx:_MARGIN + dx + W] for dy, dx in _DV_TAPS]
+    taps = [
+        pu[_MARGIN + dy : _MARGIN + dy + H, _MARGIN + dx : _MARGIN + dx + W] for dy, dx in _DU_TAPS
+    ]
+    taps += [
+        pv[_MARGIN + dy : _MARGIN + dy + H, _MARGIN + dx : _MARGIN + dx + W] for dy, dx in _DV_TAPS
+    ]
     return np.stack(taps, axis=2).astype(np.int16)
 
 
@@ -66,17 +83,17 @@ def descriptor_costs(desc_l: np.ndarray, desc_r: np.ndarray, D: int) -> np.ndarr
     H, W, _ = desc_l.shape
     C = np.full((H, W, D), _BIG, np.int32)
     for d in range(D):
-        C[:, d:, d] = np.abs(desc_l[:, d:] - desc_r[:, :W - d]).sum(axis=2, dtype=np.int32)
+        C[:, d:, d] = np.abs(desc_l[:, d:] - desc_r[:, : W - d]).sum(axis=2, dtype=np.int32)
     ## Edge rows/columns have no full descriptor; libelas doesn't match them.
     C[_edge_mask(H, W)] = _BIG
     for d in range(D):  # right pixel x - d must also be away from the edge
-        C[:, :min(W, d + _MARGIN), d] = _BIG
+        C[:, : min(W, d + _MARGIN), d] = _BIG
     return C
 
 
 def _edge_mask(H: int, W: int) -> np.ndarray:
     m = np.ones((H, W), bool)
-    m[_MARGIN:H - _MARGIN, _MARGIN:W - _MARGIN] = False
+    m[_MARGIN : H - _MARGIN, _MARGIN : W - _MARGIN] = False
     return m
 
 
@@ -111,7 +128,9 @@ def interpolate_gaps(disp: np.ndarray, max_width: int, max_discon: float) -> np.
     return out
 
 
-def adaptive_mean(disp: np.ndarray, img: np.ndarray, intensity: float = MEAN_INTENSITY) -> np.ndarray:
+def adaptive_mean(
+    disp: np.ndarray, img: np.ndarray, intensity: float = MEAN_INTENSITY
+) -> np.ndarray:
     """libelas's adaptive mean: along rows, then along columns, replace each valid
     disparity by the mean of its valid neighbours weighted by max(0, 1 - |I_n - I_c| /
     intensity), so averaging stops at image edges. Holes stay holes."""
@@ -165,17 +184,32 @@ class ELAS(StereoMatcher):
                        from the centre pixel (grey levels). libelas uses 4; the
                        HM01B0's sensor noise needs more, or almost nothing is averaged.
     """
+
     name = "elas"
 
-    def __init__(self, num_disparities: int = config.NUM_DISPARITIES,
-                 support_threshold: float = 0.85, support_texture: int = 10,
-                 candidate_step: int = 5, incon_window: int = 5, incon_threshold: int = 2,
-                 incon_min_support: int = 10, grid_size: int = 20,
-                 beta: float = 0.02, gamma: float = 3, sigma: float = 1, sradius: int = 2,
-                 match_texture: int = 1, lr_threshold: float = 2,
-                 speckle_size: int = 200, speckle_sim_threshold: float = 1,
-                 ipol_gap_width: int = 3, ipol_discon: float = 3,
-                 adaptive_mean: bool = True, mean_intensity: float = MEAN_INTENSITY):
+    def __init__(
+        self,
+        num_disparities: int = config.NUM_DISPARITIES,
+        support_threshold: float = 0.85,
+        support_texture: int = 10,
+        candidate_step: int = 5,
+        incon_window: int = 5,
+        incon_threshold: int = 2,
+        incon_min_support: int = 10,
+        grid_size: int = 20,
+        beta: float = 0.02,
+        gamma: float = 3,
+        sigma: float = 1,
+        sradius: int = 2,
+        match_texture: int = 1,
+        lr_threshold: float = 2,
+        speckle_size: int = 200,
+        speckle_sim_threshold: float = 1,
+        ipol_gap_width: int = 3,
+        ipol_discon: float = 3,
+        adaptive_mean: bool = True,
+        mean_intensity: float = MEAN_INTENSITY,
+    ):
         super().__init__(num_disparities)
         self.support_threshold = support_threshold
         self.support_texture = support_texture
@@ -191,8 +225,9 @@ class ELAS(StereoMatcher):
         self.adaptive_mean, self.mean_intensity = adaptive_mean, mean_intensity
         ## Prior in cost units for |d - plane| = 0, 1, ..., sradius; zero further out.
         delta = np.arange(sradius + 1)
-        self._prior = ((np.log(gamma) - np.log(gamma + np.exp(-delta ** 2 / (2 * sigma ** 2)))) / beta
-                       ).astype(np.float32)
+        self._prior = (
+            (np.log(gamma) - np.log(gamma + np.exp(-(delta**2) / (2 * sigma**2)))) / beta
+        ).astype(np.float32)
 
     def _compute(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
         D = self.num_disparities
@@ -253,18 +288,19 @@ class ELAS(StereoMatcher):
     def _remove_inconsistent(self, d: np.ndarray) -> np.ndarray:
         valid = d >= 0
         r = self.incon_window
-        padded = np.pad(np.where(valid, d, -10 ** 6), r, constant_values=-10 ** 6)
+        padded = np.pad(np.where(valid, d, -(10**6)), r, constant_values=-(10**6))
         count = np.zeros(d.shape, np.int32)
         h, w = d.shape
         for oy in range(2 * r + 1):
             for ox in range(2 * r + 1):
-                count += np.abs(padded[oy:oy + h, ox:ox + w] - d) <= self.incon_threshold
+                count += np.abs(padded[oy : oy + h, ox : ox + w] - d) <= self.incon_threshold
         return np.where(valid & (count >= self.incon_min_support), d, -1)
 
     ## ---- dense matching ----------------------------------------------------
 
-    def dense(self, C: np.ndarray, tex: np.ndarray, support: np.ndarray,
-              subpixel: bool = True) -> np.ndarray:
+    def dense(
+        self, C: np.ndarray, tex: np.ndarray, support: np.ndarray, subpixel: bool = True
+    ) -> np.ndarray:
         H, W, D = C.shape
         plane = self._plane_prior(support, W, H)
         if plane is None:
@@ -272,7 +308,9 @@ class ELAS(StereoMatcher):
 
         ## Disparities to try: the support disparities in each grid cell...
         g = self.grid_size
-        allowed = self._disparity_grid(support, W, H, D)[(np.arange(H) // g)[:, None], (np.arange(W) // g)[None, :]]
+        allowed = self._disparity_grid(support, W, H, D)[
+            (np.arange(H) // g)[:, None], (np.arange(W) // g)[None, :]
+        ]
         ## ...plus those within sradius of the plane, with the prior bonus.
         delta = np.abs(np.arange(D)[None, None, :] - np.rint(plane)[..., None])
         near = delta <= self.sradius

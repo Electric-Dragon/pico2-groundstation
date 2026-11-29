@@ -166,8 +166,10 @@ class StereoAssembler:
         if part.missing:
             return salvaged
         del self._partials[key]
-        return self._finish(Frame(hdr.cam_id, hdr.frame_id, part.hdr.t_capture_us, part.image),
-                            now) or salvaged
+        return (
+            self._finish(Frame(hdr.cam_id, hdr.frame_id, part.hdr.t_capture_us, part.image), now)
+            or salvaged
+        )
 
     def _salvage(self, cam_id: int, frame_id: int, now: float) -> StereoPair | None:
         """Finish this camera's in-flight frames older than frame_id that lack at most

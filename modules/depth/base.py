@@ -1,4 +1,5 @@
 """The interface every stereo matcher implements."""
+
 from abc import ABC, abstractmethod
 from typing import ClassVar
 
@@ -19,6 +20,7 @@ class StereoMatcher(ABC):
     received (interpolated rows of a partial frame). Every disparity whose match
     involves one of them is set to NaN.
     """
+
     name: ClassVar[str]
 
     def __init__(self, num_disparities: int = config.NUM_DISPARITIES):
@@ -26,10 +28,16 @@ class StereoMatcher(ABC):
             raise ValueError(f"num_disparities must be at least 2, got {num_disparities}")
         self.num_disparities = num_disparities
 
-    def compute(self, left: np.ndarray, right: np.ndarray,
-                missing: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+    def compute(
+        self,
+        left: np.ndarray,
+        right: np.ndarray,
+        missing: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> np.ndarray:
         if left.shape != right.shape or left.ndim != 2:
-            raise ValueError(f"need two grayscale images of one size, got {left.shape} and {right.shape}")
+            raise ValueError(
+                f"need two grayscale images of one size, got {left.shape} and {right.shape}"
+            )
         if left.dtype != np.uint8 or right.dtype != np.uint8:
             raise ValueError(f"need uint8 images, got {left.dtype} and {right.dtype}")
         disp = self._compute(left, right)
@@ -48,8 +56,9 @@ class StereoMatcher(ABC):
 MISSING_PAD = 2  # rows around a missing one whose matching windows reach into it
 
 
-def unmatched(miss_l: np.ndarray, miss_r: np.ndarray, num_disparities: int,
-              pad: int = MISSING_PAD) -> np.ndarray:
+def unmatched(
+    miss_l: np.ndarray, miss_r: np.ndarray, num_disparities: int, pad: int = MISSING_PAD
+) -> np.ndarray:
     """Left pixels whose disparity can't be trusted: missing themselves, or with a missing
     right pixel among their candidates x - d, d < num_disparities (rows grown by pad)."""
     tall = np.ones((2 * pad + 1, 1), np.uint8)

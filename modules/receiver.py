@@ -154,15 +154,23 @@ def main() -> None:
                     if args.show:
                         view = np.hstack([pair.left.image, pair.right.image])
                         label = f"{fps:.1f} fps"
-                        cv.putText(view, label, (8, 22), cv.FONT_HERSHEY_SIMPLEX, 0.6, 0, 3, cv.LINE_AA)
-                        cv.putText(view, label, (8, 22), cv.FONT_HERSHEY_SIMPLEX, 0.6, 255, 1, cv.LINE_AA)
+                        cv.putText(
+                            view, label, (8, 22), cv.FONT_HERSHEY_SIMPLEX, 0.6, 0, 3, cv.LINE_AA
+                        )
+                        cv.putText(
+                            view, label, (8, 22), cv.FONT_HERSHEY_SIMPLEX, 0.6, 255, 1, cv.LINE_AA
+                        )
                         cv.imshow("left | right", view)
                 if args.show and cv.waitKey(1) & 0xFF == ord("q"):
                     break
 
                 now = time.monotonic()
                 if now - last >= 1.0:
-                    size = f"{latest.left.image.shape[1]}x{latest.left.image.shape[0]}" if latest else "-"
+                    size = (
+                        f"{latest.left.image.shape[1]}x{latest.left.image.shape[0]}"
+                        if latest
+                        else "-"
+                    )
                     skew = f"{latest.skew_us}us" if latest else "-"
                     fps = count / (now - last)
                     log.info(

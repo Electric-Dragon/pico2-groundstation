@@ -81,8 +81,12 @@ if CAM_LEFT == CAM_RIGHT:
     raise SystemExit(f"GCS_CAM_LEFT and GCS_CAM_RIGHT are both {CAM_LEFT}")
 
 ## ---- obstacles (polytope3d on live depth, `modules.depth --obstacles`) ----
-OBSTACLE_ALGO: str = _get("GCS_OBSTACLE_ALGO", "aabb")  # aabb|obb|kdop14|kdop26|hull|hull_simple|split_obb
-OBSTACLE_MAX_RANGE: float = _get("GCS_OBSTACLE_MAX_RANGE", 4.0, float)  # metres; stereo error grows with Z²
+OBSTACLE_ALGO: str = _get(
+    "GCS_OBSTACLE_ALGO", "aabb"
+)  # aabb|obb|kdop14|kdop26|hull|hull_simple|split_obb
+OBSTACLE_MAX_RANGE: float = _get(
+    "GCS_OBSTACLE_MAX_RANGE", 4.0, float
+)  # metres; stereo error grows with Z²
 ## drop pixels whose disparity differs from a neighbour's by more than this (px), 0 = off
 OBSTACLE_EDGE_PX: float = _get("GCS_OBSTACLE_EDGE_PX", 2.0, float)
 ## inflate each polytope by margin + depth error at its median Z (disp_err px of disparity), capped

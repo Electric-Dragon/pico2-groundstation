@@ -12,6 +12,7 @@ weight; the matchers' own uniqueness and left/right checks decide which those ar
 
 Needs cv.ximgproc (opencv-contrib-python).
 """
+
 import cv2 as cv
 import numpy as np
 
@@ -19,8 +20,13 @@ from .. import config
 from .base import StereoMatcher
 
 
-def wls_filter(disp: np.ndarray, guide: np.ndarray, lam: float = config.WLS_LAMBDA,
-               sigma_color: float = config.WLS_SIGMA, fill: bool = config.WLS_FILL) -> np.ndarray:
+def wls_filter(
+    disp: np.ndarray,
+    guide: np.ndarray,
+    lam: float = config.WLS_LAMBDA,
+    sigma_color: float = config.WLS_SIGMA,
+    fill: bool = config.WLS_FILL,
+) -> np.ndarray:
     """WLS-smooth a float disparity map (NaN = no match) guided by the uint8 image it belongs to.
 
     Holes stay NaN unless `fill`; with `fill`, they take a value from the valid
@@ -48,12 +54,20 @@ class WLS(StereoMatcher):
     fill: fill holes too. Off by default: filled values are guesses, and for
         obstacle detection "unknown" is safer than a guess.
     """
+
     name = "wls"
 
-    def __init__(self, matcher: StereoMatcher, lam: float = config.WLS_LAMBDA,
-                 sigma_color: float = config.WLS_SIGMA, fill: bool = config.WLS_FILL):
+    def __init__(
+        self,
+        matcher: StereoMatcher,
+        lam: float = config.WLS_LAMBDA,
+        sigma_color: float = config.WLS_SIGMA,
+        fill: bool = config.WLS_FILL,
+    ):
         if not hasattr(cv, "ximgproc"):
-            raise ValueError("WLS needs cv.ximgproc: install opencv-contrib-python, not opencv-python")
+            raise ValueError(
+                "WLS needs cv.ximgproc: install opencv-contrib-python, not opencv-python"
+            )
         if lam <= 0 or sigma_color <= 0:
             raise ValueError(f"WLS lambda and sigma must be positive, got {lam} and {sigma_color}")
         super().__init__(matcher.num_disparities)
@@ -61,11 +75,16 @@ class WLS(StereoMatcher):
         self.name = f"{matcher.name}+wls"
         self.lam, self.sigma_color, self.fill = lam, sigma_color, fill
 
-    def compute(self, left: np.ndarray, right: np.ndarray,
-                missing: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+    def compute(
+        self,
+        left: np.ndarray,
+        right: np.ndarray,
+        missing: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> np.ndarray:
         ## Mask before filtering, so missing rows carry no weight (and stay NaN unless fill).
-        return wls_filter(self.matcher.compute(left, right, missing), left, self.lam,
-                          self.sigma_color, self.fill)
+        return wls_filter(
+            self.matcher.compute(left, right, missing), left, self.lam, self.sigma_color, self.fill
+        )
 
     def _compute(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
         return self.compute(left, right)
