@@ -40,7 +40,9 @@ def _wall_stats(frames, true_dist: float | None):
     print(f"\nWall fit ({len(zs)} frames):")
     print(f"  median Z     = {z_med:.3f} m")
     if true_dist is not None:
-        print(f"  bias vs true = {z_med - true_dist:+.3f} m ({100 * (z_med - true_dist) / true_dist:+.1f}%)")
+        print(
+            f"  bias vs true = {z_med - true_dist:+.3f} m ({100 * (z_med - true_dist) / true_dist:+.1f}%)"
+        )
     print(f"  plane sigma  = {sigma_z * 1000:.1f} mm  ->  estimated noise_k = {k_est:.5f} m^-1")
 
 
@@ -62,7 +64,11 @@ def _sweep_tuning(frames, remove_floor: bool):
                 res = run_pipeline(f, cfg)
                 obs_counts.append(len(res.obstacles))
                 pt_counts.append(res.counts.get("after_outliers", 0))
-                vols.extend(total_volume(o.polytopes["aabb"]) for o in res.obstacles if "aabb" in o.polytopes)
+                vols.extend(
+                    total_volume(o.polytopes["aabb"])
+                    for o in res.obstacles
+                    if "aabb" in o.polytopes
+                )
             med_vol = float(np.median(vols)) if vols else float("nan")
             print(
                 f"{std_ratio:9.1f} {eps:7.2f} {np.mean(obs_counts):10.1f} "
@@ -73,8 +79,12 @@ def _sweep_tuning(frames, remove_floor: bool):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("recording", type=Path, help="folder of recorded DepthFrame .npz files")
-    parser.add_argument("--wall", action="store_true", help="fit a plane to estimate bias & noise_k")
-    parser.add_argument("--true-dist", type=float, default=None, help="tape-measured wall distance (m)")
+    parser.add_argument(
+        "--wall", action="store_true", help="fit a plane to estimate bias & noise_k"
+    )
+    parser.add_argument(
+        "--true-dist", type=float, default=None, help="tape-measured wall distance (m)"
+    )
     parser.add_argument("--no-floor", action="store_true", help="disable RANSAC floor removal")
     parser.add_argument("--max-frames", type=int, default=20, help="limit frames for fast sweeps")
     args = parser.parse_args()
