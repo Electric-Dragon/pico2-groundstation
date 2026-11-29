@@ -36,7 +36,7 @@ class PipelineConfig:
     remove_floor: bool = True
     floor_threshold: float = 0.02
     floor_threshold_per_z2: float = 0.0
-    cluster_method: str = "euclidean"
+    cluster_method: str = "dbscan"
     eps: float = 0.06
     min_points: int = 10
     algorithms: tuple = DEFAULT_ALGORITHMS
