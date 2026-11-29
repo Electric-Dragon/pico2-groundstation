@@ -14,9 +14,11 @@ from scipy.spatial import ConvexHull
 from polytope3d.metrics import containment_rate, gap_stats, total_volume
 from polytope3d.pipeline import DEFAULT_ALGORITHMS, PipelineConfig, run_pipeline
 from polytope3d.scenes import SCENES, get_scene
+from polytope3d.algos import ALGORITHMS, MULTI_ALGORITHMS
 
 SCRATCH = Path(__file__).resolve().parent.parent / "scratch"
 
+ALL_ALGOS = (*ALGORITHMS, *MULTI_ALGORITHMS)
 
 def draw_polytope(ax, poly, color):
     """Draw polytope edges in the (X, Z, -Y) view used for the scatter plot."""
@@ -31,12 +33,14 @@ def main():
     parser.add_argument("--scene", default="simple", choices=sorted(SCENES))
     parser.add_argument("--method", default="hull_simple")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--method", default="hull_simple", choices=ALL_ALGOS)
     args = parser.parse_args()
 
     scene = get_scene(args.scene)
     frame = scene.render(seed=args.seed)
     algorithms = (*DEFAULT_ALGORITHMS, "split_obb")
     config = PipelineConfig(**scene.pipeline, algorithms=algorithms)
+    config = PipelineConfig(**scene.pipeline, algorithms=ALL_ALGOS)
     result = run_pipeline(frame, config)
 
     print(f"scene '{scene.name}': {scene.description}")

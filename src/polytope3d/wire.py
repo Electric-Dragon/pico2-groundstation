@@ -36,6 +36,7 @@ METHOD_TO_ID = {
     "hull": 5,
     "hull_simple": 6,
     "split_obb": 7,
+    "vhacd": 8,
 }
 ID_TO_METHOD = {v: k for k, v in METHOD_TO_ID.items()}
 
