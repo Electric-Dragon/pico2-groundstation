@@ -66,8 +66,12 @@ typedef struct __attribute__((packed)) {
 } chunk_hdr_t;
 ```
 
-A frame counts as complete only when every row has arrived. Frames with missing
-chunks are dropped after a timeout. Left and right are paired by `frame_id`, and a
+A frame that lost at most `GCS_MAX_MISSING_PCT` (default 5) % of its rows is
+still used: once chunks of the camera's next frame arrive, the missing rows are
+interpolated from the rows around them, and the depth stage marks every
+disparity that depends on them as unknown (NaN). Frames missing more are dropped
+after a timeout. `calibrate capture` uses complete frames only; set
+`GCS_MAX_MISSING_PCT=0` for that everywhere. Left and right are paired by `frame_id`, and a
 pair is rejected if its two `t_capture_us` values differ by more than
 `GCS_MAX_SKEW_US`. The firmware should record `t_capture_us` at the start of the
 frame (VSYNC).
@@ -92,6 +96,7 @@ Every setting has a default in `modules/config.py` and can be overridden with a
 | `GCS_MAGIC` / `GCS_VERSION` | unset (not checked) | header magic/version, hex allowed (`0x5053`) |
 | `GCS_CAM_LEFT` / `GCS_CAM_RIGHT` | `0` / `1` | which `cam_id` is which camera |
 | `GCS_SOURCE` | unset (any) | only accept packets from this IP |
+| `GCS_MAX_MISSING_PCT` | `5` | still use a frame that lost up to this % of its rows (0 = complete only) |
 | `GCS_PATTERN` | `8x5` | calibration board inner corners |
 | `GCS_SQUARE_MM` | unset | measured board square size |
 | `GCS_DEPTH_ALGO` | `sgbm` | stereo matcher: `sgbm`, `census-sgm` or `elas` |
@@ -116,8 +121,9 @@ e.g. `uv run modules/calibrate.py ...`.
 uv run python -m modules.receiver --show
 ```
 
-`incomplete` counts frames lost to dropped chunks, `unpaired` counts frames whose
-partner never arrived, and `skewed` counts pairs with a left/right timing
+`incomplete` counts frames lost to dropped chunks, `partial` counts frames used
+anyway with up to `GCS_MAX_MISSING_PCT` % of their rows filled in
+(`filled_rows`), `unpaired` counts frames whose partner never arrived, and `skewed` counts pairs with a left/right timing
 mismatch (a sync problem). The `link:` line gives chunks/s and, for frames
 that went incomplete in that interval, the share of their rows that never
 arrived: a low % means a few chunks lost per frame, a high % means the link

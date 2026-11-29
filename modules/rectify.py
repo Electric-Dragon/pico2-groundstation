@@ -91,6 +91,23 @@ class Rectification:
             cv.remap(right, *self.map_r, cv.INTER_LINEAR),
         )
 
+    def rectify_missing(
+        self, rows_l: np.ndarray | None, rows_r: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Rectified (left, right) bool masks of the pixels that came from missing raw rows
+        (Frame.missing), or None when neither image had any."""
+        if rows_l is None and rows_r is None:
+            return None
+        w, h = self.size
+
+        def warp(rows, maps):
+            if rows is None:
+                return np.zeros((h, w), bool)
+            raw = np.repeat(rows.astype(np.uint8)[:, None] * 255, w, axis=1)
+            return cv.remap(raw, *maps, cv.INTER_LINEAR) > 0
+
+        return warp(rows_l, self.map_l), warp(rows_r, self.map_r)
+
     def rectify_points(self, pts: np.ndarray, right: bool = False) -> np.ndarray:
         """Where raw image points (N, 1, 2) land in the rectified image."""
         if right:

@@ -34,12 +34,16 @@ def no_display() -> bool:
 def link_report(now: Stats, prev: Stats, dt: float) -> str:
     """Chunk rate and frame loss between two Stats snapshots. The missing-row share tells a
     few lost chunks per frame (low %) apart from the link dropping out (high %). Frames
-    that lost every chunk are never seen and don't count."""
+    that lost every chunk are never seen and don't count. Frames used anyway with a few
+    rows filled in (GCS_MAX_MISSING_PCT) are counted separately."""
     lost = now.incomplete - prev.incomplete
     text = f"{(now.chunks - prev.chunks) / dt:.0f} chunks/s  {lost} frames incomplete"
     if lost:
         rows = now.incomplete_rows - prev.incomplete_rows
         text += f" ({(now.missing_rows - prev.missing_rows) / rows:.0%} of their rows missing)"
+    filled = now.partial - prev.partial
+    if filled:
+        text += f", {filled} used with {now.filled_rows - prev.filled_rows} rows filled in"
     return text
 
 

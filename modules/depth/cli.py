@@ -86,9 +86,10 @@ def with_rate(view: np.ndarray, arrivals: deque[float], now: float) -> np.ndarra
     return shown
 
 
-def timed(matcher: StereoMatcher, left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, float]:
+def timed(matcher: StereoMatcher, left: np.ndarray, right: np.ndarray,
+          missing: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, float]:
     t0 = time.perf_counter()
-    disp = matcher.compute(left, right)
+    disp = matcher.compute(left, right, missing)
     return disp, (time.perf_counter() - t0) * 1000
 
 
@@ -169,7 +170,9 @@ def run_live(args, matcher: StereoMatcher) -> None:
                     arrivals.append(time.monotonic())
                     r = rect.at(pair.left.image.shape[::-1])
                     left, right = r.rectify(pair.left.image, pair.right.image)
-                    disp, ms = timed(matcher, left, right)
+                    ## rows lost in transit were interpolated; leave their depth unknown
+                    missing = r.rectify_missing(pair.left.missing, pair.right.missing)
+                    disp, ms = timed(matcher, left, right, missing)
                     times.append(ms)
                     view = render(left, disp, matcher, ms, r)
                     if args.obstacles:

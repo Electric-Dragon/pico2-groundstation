@@ -28,7 +28,7 @@ import cv2 as cv
 import numpy as np
 
 from . import config
-from .assembler import StereoPair
+from .assembler import StereoAssembler, StereoPair
 from .receiver import Receiver, no_display
 from .rectify import DEFAULT_CALIB, Rectifier, draw_rows
 
@@ -201,7 +201,9 @@ def capture(args: argparse.Namespace) -> None:
         f"auto-capturing {args.target} pairs" if headless else "space = save, a = auto, q = quit",
     )
 
-    with Receiver(args.port, args.host, args.source) as rx:
+    ## Interpolated rows would shift corners: calibrate from complete frames only.
+    asm = StereoAssembler(max_missing=0)
+    with Receiver(args.port, args.host, args.source, assembler=asm) as rx:
         while not (headless and auto.count >= args.target):
             pair = rx.get(timeout=0.1)
             now = time.monotonic()

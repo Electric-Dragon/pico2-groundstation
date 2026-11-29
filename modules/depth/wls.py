@@ -61,6 +61,11 @@ class WLS(StereoMatcher):
         self.name = f"{matcher.name}+wls"
         self.lam, self.sigma_color, self.fill = lam, sigma_color, fill
 
+    def compute(self, left: np.ndarray, right: np.ndarray,
+                missing: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+        ## Mask before filtering, so missing rows carry no weight (and stay NaN unless fill).
+        return wls_filter(self.matcher.compute(left, right, missing), left, self.lam,
+                          self.sigma_color, self.fill)
+
     def _compute(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
-        return wls_filter(self.matcher.compute(left, right), left, self.lam, self.sigma_color,
-                          self.fill)
+        return self.compute(left, right)

@@ -53,6 +53,8 @@ RCVBUF: int = _get("GCS_RCVBUF", 4 << 20, _int)
 ## ---- frame assembly ----
 FRAME_TIMEOUT_S: float = _get("GCS_FRAME_TIMEOUT_S", 0.5, float)
 MAX_SKEW_US: int = _get("GCS_MAX_SKEW_US", 1000, _int)
+## use a frame with up to this % of its rows lost (filled by interpolation, masked in depth); 0 = off
+MAX_MISSING_PCT: float = _get("GCS_MAX_MISSING_PCT", 5.0, float)
 
 ## ---- calibration / rectification ----
 DATA_DIR: Path = _get("GCS_DATA_DIR", Path("data"), Path)

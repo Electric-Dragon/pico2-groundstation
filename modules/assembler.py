@@ -2,6 +2,10 @@
 
 The cameras are hardware-synced, so both halves of a pair share a frame_id.
 Output is in frame_id order: once a pair is emitted, anything older is dropped.
+
+A frame missing at most max_missing of its rows is still used: once chunks of a
+newer frame from the same camera arrive, its gaps are filled by interpolating the
+rows above and below, and Frame.missing marks which rows those were.
 """
 
 import logging
@@ -27,6 +31,7 @@ class Frame:
     frame_id: int
     t_capture_us: int
     image: np.ndarray  # (height, width) uint8
+    missing: np.ndarray | None = None  # (height,) bool, True = row interpolated; None = complete
 
 
 @dataclass(slots=True)
@@ -39,6 +44,10 @@ class StereoPair:
     def skew_us(self) -> int:
         return abs(self.left.t_capture_us - self.right.t_capture_us)
 
+    @property
+    def complete(self) -> bool:
+        return self.left.missing is None and self.right.missing is None
+
 
 @dataclass(slots=True)
 class Stats:
@@ -49,6 +58,8 @@ class Stats:
     incomplete: int = 0  # frames dropped with rows missing
     incomplete_rows: int = 0  # total rows of those frames
     missing_rows: int = 0  # how many of those rows never arrived
+    partial: int = 0  # frames used despite missing rows (filled in), up to max_missing
+    filled_rows: int = 0  # rows interpolated in those frames
     unpaired: int = 0  # complete frames whose partner never completed
     skewed: int = 0  # pairs dropped for exceeding max_skew_us
     resets: int = 0
@@ -70,6 +81,21 @@ class _Partial:
         self.rows[rows] = True
         self.image[rows] = np.frombuffer(payload, np.uint8).reshape(hdr.row_count, hdr.width)
 
+    def fill(self) -> np.ndarray:
+        """Interpolate the missing rows from the nearest received rows above and below
+        (copy the nearest one at the top and bottom edges). Returns the missing-row mask."""
+        missing = ~self.rows
+        have = np.flatnonzero(self.rows)
+        gaps = np.flatnonzero(missing)
+        i = np.searchsorted(have, gaps)
+        above = have[np.clip(i - 1, 0, len(have) - 1)]
+        below = have[np.clip(i, 0, len(have) - 1)]
+        span = np.where(below > above, below - above, 1)
+        w = np.clip((gaps - above) / span, 0, 1)[:, None]
+        img = self.image
+        img[gaps] = ((1 - w) * img[above] + w * img[below] + 0.5).astype(np.uint8)
+        return missing
+
 
 class StereoAssembler:
     """Feed it datagrams with push(); it returns a StereoPair when one completes."""
@@ -78,10 +104,12 @@ class StereoAssembler:
         self,
         timeout_s: float = config.FRAME_TIMEOUT_S,
         max_skew_us: int = config.MAX_SKEW_US,
+        max_missing: float = config.MAX_MISSING_PCT / 100,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.timeout_s = timeout_s
         self.max_skew_us = max_skew_us
+        self.max_missing = max_missing  # fraction of rows a frame may lack and still be used
         self.stats = Stats()
         self._clock = clock
         self.reset()
@@ -119,31 +147,54 @@ class StereoAssembler:
             self.stats.resets += 1
             self.reset()
 
+        ## Chunks of a newer frame from this camera mean its older frames are finished
+        ## sending; use the ones that are only missing a few rows.
+        salvaged = self._salvage(hdr.cam_id, hdr.frame_id, now) if self.max_missing > 0 else None
+
         key = (hdr.cam_id, hdr.frame_id)
         if key in self._complete:
             self.stats.rejected += 1
-            return None
+            return salvaged
         part = self._partials.get(key)
         if part is None:
             part = self._partials[key] = _Partial(hdr, now)
         elif (hdr.width, hdr.height) != (part.hdr.width, part.hdr.height):
             self.stats.rejected += 1
-            return None
+            return salvaged
 
         part.add(hdr, payload)
         if part.missing:
-            return None
-
+            return salvaged
         del self._partials[key]
-        frame = Frame(hdr.cam_id, hdr.frame_id, part.hdr.t_capture_us, part.image)
-        other_cam = CAM_RIGHT if hdr.cam_id == CAM_LEFT else CAM_LEFT
-        other = self._complete.pop((other_cam, hdr.frame_id), None)
-        if other is None:
-            self._complete[key] = (frame, now)
-            return None
+        return self._finish(Frame(hdr.cam_id, hdr.frame_id, part.hdr.t_capture_us, part.image),
+                            now) or salvaged
 
-        left, right = (frame, other[0]) if hdr.cam_id == CAM_LEFT else (other[0], frame)
-        return self._emit(StereoPair(hdr.frame_id, left, right))
+    def _salvage(self, cam_id: int, frame_id: int, now: float) -> StereoPair | None:
+        """Finish this camera's in-flight frames older than frame_id that lack at most
+        max_missing of their rows, filling the gaps. Returns the newest pair this completes."""
+        pair = None
+        for key in sorted(k for k in self._partials if k[0] == cam_id and k[1] < frame_id):
+            part = self._partials.get(key)
+            if part is None:  # dropped by an earlier pair's _emit
+                continue
+            if part.missing > self.max_missing * part.hdr.height:
+                continue  # left to time out
+            del self._partials[key]
+            self.stats.partial += 1
+            self.stats.filled_rows += part.missing
+            frame = Frame(cam_id, key[1], part.hdr.t_capture_us, part.image, part.fill())
+            pair = self._finish(frame, now) or pair
+        return pair
+
+    def _finish(self, frame: Frame, now: float) -> StereoPair | None:
+        """Pair a finished frame with its partner, or hold it until the partner finishes."""
+        other_cam = CAM_RIGHT if frame.cam_id == CAM_LEFT else CAM_LEFT
+        other = self._complete.pop((other_cam, frame.frame_id), None)
+        if other is None:
+            self._complete[(frame.cam_id, frame.frame_id)] = (frame, now)
+            return None
+        left, right = (frame, other[0]) if frame.cam_id == CAM_LEFT else (other[0], frame)
+        return self._emit(StereoPair(frame.frame_id, left, right))
 
     def _emit(self, pair: StereoPair) -> StereoPair | None:
         self._drop(lambda fid, t: fid > pair.frame_id)
