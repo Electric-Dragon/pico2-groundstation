@@ -8,7 +8,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "numpy>=2.5.4",
     "open3d>=0.20.0",
-    "opencv-python>=5.0.0.93",
+    "opencv-contrib-python>=5.0.0.93",
     "python-dotenv>=1.2.4",
     "scipy>=1.18.1",
 ]

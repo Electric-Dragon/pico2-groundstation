@@ -69,6 +69,11 @@ CENSUS_WINDOW: str = _get("GCS_CENSUS_WINDOW", "9x7")
 SGM_P1: int = _get("GCS_SGM_P1", 10, _int)
 SGM_P2: int = _get("GCS_SGM_P2", 120, _int)
 SGM_PATHS: int = _get("GCS_SGM_PATHS", 8, _int)
+## WLS post-filter (modules/depth/wls.py), off unless GCS_WLS or --wls
+WLS: bool = _get("GCS_WLS", False, _bool)
+WLS_LAMBDA: float = _get("GCS_WLS_LAMBDA", 8000.0, float)  # smoothing strength
+WLS_SIGMA: float = _get("GCS_WLS_SIGMA", 1.5, float)  # image edge sensitivity
+WLS_FILL: bool = _get("GCS_WLS_FILL", False, _bool)  # also fill holes (guesses)
 
 if CAM_LEFT == CAM_RIGHT:
     raise SystemExit(f"GCS_CAM_LEFT and GCS_CAM_RIGHT are both {CAM_LEFT}")

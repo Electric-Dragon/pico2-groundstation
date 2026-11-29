@@ -24,6 +24,7 @@ import numpy as np
 from .. import config, obstacles
 from ..rectify import DEFAULT_CALIB, Rectification, Rectifier
 from . import ALGORITHMS, StereoMatcher, create, depth_mm
+from .wls import WLS
 
 log = logging.getLogger(__name__)
 
@@ -158,6 +159,14 @@ def main(argv: list[str] | None = None) -> None:
                         help=f"stereo matcher (default {config.DEPTH_ALGO}, from GCS_DEPTH_ALGO)")
     parser.add_argument("--num-disparities", type=int, default=config.NUM_DISPARITIES,
                         help=f"disparity search range in px (default {config.NUM_DISPARITIES})")
+    parser.add_argument("--wls", action=argparse.BooleanOptionalAction, default=config.WLS,
+                        help=f"edge-aware WLS post-filter on the disparity (default {config.WLS})")
+    parser.add_argument("--wls-lambda", type=float, default=config.WLS_LAMBDA,
+                        help=f"WLS smoothing strength (default {config.WLS_LAMBDA:g})")
+    parser.add_argument("--wls-sigma", type=float, default=config.WLS_SIGMA,
+                        help=f"WLS image-edge sensitivity, smaller = sharper (default {config.WLS_SIGMA:g})")
+    parser.add_argument("--wls-fill", action=argparse.BooleanOptionalAction, default=config.WLS_FILL,
+                        help=f"WLS also fills holes with guesses (default {config.WLS_FILL})")
     parser.add_argument("--calib", type=Path, default=DEFAULT_CALIB)
     parser.add_argument("--alpha", type=float, default=config.ALPHA, help="0 = crop to valid pixels, 1 = keep all")
     parser.add_argument("--images", nargs=2, type=Path, metavar=("LEFT", "RIGHT"),
@@ -183,6 +192,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         matcher = create(args.algo, num_disparities=args.num_disparities)
+        if args.wls:
+            matcher = WLS(matcher, args.wls_lambda, args.wls_sigma, args.wls_fill)
     except ValueError as e:  # bad settings, e.g. from .env
         sys.exit(str(e))
     log.info("depth algorithm: %r", matcher)

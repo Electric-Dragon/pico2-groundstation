@@ -34,6 +34,7 @@ modules/
     census_sgm.py  census cost + semi-global matching (numpy)
     elas.py        ELAS: support points + triangulated prior (numpy port of libelas)
     common.py      shared cost-volume helpers (WTA, left/right check, speckles)
+    wls.py         optional edge-aware WLS post-filter, wraps any matcher (--wls)
     cli.py         live viewer, also behind main.py
   obstacles.py   disparity → DepthFrame (metres, rectified intrinsics) → polytope3d; drawing
 main.py          entry point: live depth (same as python -m modules.depth)
@@ -95,6 +96,7 @@ Every setting has a default in `modules/config.py` and can be overridden with a
 | `GCS_SQUARE_MM` | unset | measured board square size |
 | `GCS_DEPTH_ALGO` | `sgbm` | stereo matcher: `sgbm`, `census-sgm` or `elas` |
 | `GCS_NUM_DISPARITIES` | `64` | disparity search range in px |
+| `GCS_WLS` | `false` | WLS post-filter on the disparity (`--wls`) |
 
 See `.env.example` for the rest (receive buffer, timeouts, data folder,
 rectification crop, per-algorithm matcher settings). Precedence: command-line flag > environment variable >
@@ -154,6 +156,10 @@ uv run main.py --algo elas --num-disparities 48
 # once on a saved pair, e.g. a calibration capture (rectified with data/calib.npz,
 # or pass --rectified); writes data/disparity.png
 uv run main.py --algo elas --images data/calib/0000_L.png data/calib/0000_R.png
+
+# edge-aware WLS post-filter (any --algo): removes outliers and smooths surfaces
+uv run main.py --wls
+uv run main.py --wls --wls-fill         # also fill holes (guesses; off by default)
 ```
 
 | `--algo` | Speed (320×320, 48 disparities, M-series Mac) | Notes |
@@ -165,6 +171,12 @@ uv run main.py --algo elas --images data/calib/0000_L.png data/calib/0000_R.png
 All three return float32 disparity in pixels with NaN for no match.
 `modules.depth.depth_mm(disp, rect.focal_px, rect.baseline_mm)` turns that into
 distance, and `cv2.reprojectImageTo3D(disp, rect.Q)` into a point cloud.
+`--wls` (`modules/depth/wls.py`) wraps the matcher in a weighted-least-squares
+filter guided by the left image, as OpenCV's `DisparityWLSFilter` does, but NaN
+pixels carry no weight so it works on every matcher. About +2 ms. `--wls-lambda`
+(default 8000) sets the smoothing strength, `--wls-sigma` (default 1.5) the image
+intensity step treated as an edge the disparity may jump across. Holes stay NaN
+unless `--wls-fill`. It needs `cv2.ximgproc`, hence `opencv-contrib-python`.
 New algorithms go in `modules/depth/<name>.py` as a `StereoMatcher` subclass,
 registered in `ALGORITHMS` in `modules/depth/__init__.py`.
 
