@@ -53,3 +53,9 @@ def test_dropout_fraction(intrinsics):
     clean = render_depth(intrinsics, 1.0).valid_mask.sum()
     holey = render_depth(intrinsics, 1.0, dropout=0.1, seed=1).valid_mask.sum()
     assert abs(1 - holey / clean - 0.1) < 0.02
+
+
+def test_max_depth_removes_far_pixels(intrinsics):
+    frame = render_depth(intrinsics, 1.0, max_depth=6.0)
+    assert np.nanmax(frame.depth) <= 6.0
+    assert render_depth(intrinsics, 1.0).valid_mask.sum() > frame.valid_mask.sum()
