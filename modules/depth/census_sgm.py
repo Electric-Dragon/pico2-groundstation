@@ -118,4 +118,8 @@ class CensusSGM(StereoMatcher):
         disp = winner_takes_all(S, self.uniqueness)
         disp_r = winner_takes_all(right_view(S, np.iinfo(np.int32).max), subpixel=False)
         disp = lr_check(disp, disp_r, self.lr_max_diff)
+        ## Left of x = D not every disparity is reachable (x - d < 0), so a near surface
+        ## there matches a wrong, smaller d and shows up as a far one. Blank the strip,
+        ## as SGBM does.
+        disp[:, :self.num_disparities] = np.nan
         return remove_speckles(disp, self.speckle_size, self.speckle_range)

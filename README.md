@@ -176,7 +176,7 @@ uv run main.py --wls --wls-fill         # also fill holes (guesses; off by defau
 |---|---|---|
 | `sgbm` | ~10 ms | OpenCV; the most robust on low-contrast images |
 | `census-sgm` | ~250 ms | numpy; census cost tolerates gain/exposure differences between the cameras |
-| `elas` | ~200 ms | numpy; fills low-texture areas from a planar prior. On low-contrast images, raise `beta` so the prior doesn't dominate |
+| `elas` | ~140 ms | numpy; fills low-texture areas from a planar prior, then libelas's gap interpolation and adaptive mean filter. Cleanest with `--wls` |
 
 All three return float32 disparity in pixels with NaN for no match.
 `modules.depth.depth_mm(disp, rect.focal_px, rect.baseline_mm)` turns that into
