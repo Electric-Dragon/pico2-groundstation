@@ -96,7 +96,9 @@ def _sweep(c: np.ndarray, s: np.ndarray, dx: int, P1: int, P2: int) -> None:
 
 class CensusSGM(StereoMatcher):
     """window: census window "WxH" (W*H - 1 <= 64 bits). P1/P2: SGM penalties in
-    Hamming-distance units. paths: 4 is roughly twice as fast as 8."""
+    Hamming-distance units. paths: 4 is roughly twice as fast as 8. uniqueness: percent
+    margin over the second-best cost (0 = off). lr_max_diff: left/right check tolerance
+    in px (-1 = off). speckle_size/range: as in SGBM."""
 
     name = "census-sgm"
 
@@ -107,10 +109,10 @@ class CensusSGM(StereoMatcher):
         P1: int = config.SGM_P1,
         P2: int = config.SGM_P2,
         paths: int = config.SGM_PATHS,
-        uniqueness: float = 5,
-        lr_max_diff: float = 1,
-        speckle_size: int = 100,
-        speckle_range: float = 2,
+        uniqueness: float = config.SGM_UNIQUENESS,
+        lr_max_diff: float = config.SGM_LR_MAX_DIFF,
+        speckle_size: int = config.SGM_SPECKLE_SIZE,
+        speckle_range: float = config.SGM_SPECKLE_RANGE,
     ):
         super().__init__(num_disparities)
         self.window = parse_window(window)
@@ -127,8 +129,9 @@ class CensusSGM(StereoMatcher):
         C = census_costs(left, right, self.num_disparities, self.window)
         S = sgm_aggregate(C, self.P1, self.P2, self.paths)
         disp = winner_takes_all(S, self.uniqueness)
-        disp_r = winner_takes_all(right_view(S, np.iinfo(np.int32).max), subpixel=False)
-        disp = lr_check(disp, disp_r, self.lr_max_diff)
+        if self.lr_max_diff >= 0:
+            disp_r = winner_takes_all(right_view(S, np.iinfo(np.int32).max), subpixel=False)
+            disp = lr_check(disp, disp_r, self.lr_max_diff)
         ## Left of x = D not every disparity is reachable (x - d < 0), so a near surface
         ## there matches a wrong, smaller d and shows up as a far one. Blank the strip,
         ## as SGBM does.
