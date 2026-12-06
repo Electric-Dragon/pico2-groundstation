@@ -58,6 +58,15 @@ def test_hull_is_no_larger_than_obb_or_aabb():
     assert hull_v <= fit_aabb(pts).volume() + 1e-9
 
 
+def test_hull_of_thin_sliver_stays_bounded():
+    # Side facets of a 1e-6 m tall tetrahedron round to the same normal; merging them used
+    # to leave fewer than 4 planes.
+    sliver = np.array([[0, 0, 3], [1, 0, 3], [0, 1, 3], [0.3, 0.3, 3 + 1e-6]], dtype=float)
+    poly = fit_hull(sliver)
+    assert poly.contains(sliver).all()
+    assert poly.interior_point()[1] > 0
+
+
 def test_hull_merges_duplicate_facets():
     corners = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], dtype=float)
     poly = fit_hull(corners)
