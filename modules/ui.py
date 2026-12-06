@@ -45,10 +45,8 @@ from .rectify import DEFAULT_CALIB, Rectification, Rectifier
 
 @dataclass
 class LiveParams:
-    # Active depth matcher name (its per-matcher settings live in CockpitEngine.depth_settings)
     depth_algo: str = config.DEPTH_ALGO
     wls: bool = config.WLS
-    # Polytope3D pipeline
     algo: str = config.OBSTACLE_ALGO
     cluster_method: str = "euclidean"
     min_range: float = 0.3
@@ -63,7 +61,6 @@ class LiveParams:
     floor_threshold: float = 0.02
     floor_threshold_per_z2: float = 0.01
     floor_max_tilt_deg: float = 30.0
-    # Stereo filtering, inflation, tracking & safety
     edge_px: float = config.OBSTACLE_EDGE_PX
     stride: int = config.OBSTACLE_STRIDE
     margin: float = config.OBSTACLE_MARGIN
@@ -75,23 +72,25 @@ class LiveParams:
     tracker_hold: int = config.OBSTACLE_HOLD
 
     def to_pipeline_config(self) -> PipelineConfig:
-        max_r = max(0.2, self.max_range)
-        min_r = max(0.05, min(self.min_range, max_r - 0.1))
+        max_r = max(0.2, float(self.max_range))
+        min_r = max(0.05, min(float(self.min_range), max_r - 0.1))
+        algo = self.algo if self.algo in ALL_ALGORITHMS else ALL_ALGORITHMS[0]
+        cm = self.cluster_method if self.cluster_method in ("euclidean", "dbscan") else "euclidean"
         return PipelineConfig(
             min_range=min_r,
             max_range=max_r,
-            voxel_size=max(0.0, self.voxel_size),
+            voxel_size=max(0.0, float(self.voxel_size)),
             outlier_k=max(1, int(self.outlier_k)),
-            outlier_std_ratio=max(0.1, self.outlier_std_ratio),
-            outlier_range_normalized=self.range_normalized,
-            remove_floor=self.remove_floor,
-            floor_threshold=max(0.001, self.floor_threshold),
-            floor_threshold_per_z2=max(0.0, self.floor_threshold_per_z2),
-            floor_max_tilt_deg=float(self.floor_max_tilt_deg),
-            cluster_method=self.cluster_method,
-            eps=max(0.005, self.eps),
+            outlier_std_ratio=max(0.1, float(self.outlier_std_ratio)),
+            outlier_range_normalized=bool(self.range_normalized),
+            remove_floor=bool(self.remove_floor),
+            floor_threshold=max(0.001, float(self.floor_threshold)),
+            floor_threshold_per_z2=max(0.0, float(self.floor_threshold_per_z2)),
+            floor_max_tilt_deg=float(np.clip(self.floor_max_tilt_deg, 1.0, 89.0)),
+            cluster_method=cm,
+            eps=max(0.005, float(self.eps)),
             min_points=max(1, int(self.min_points)),
-            algorithms=(self.algo,),
+            algorithms=(algo,),
             margin=0.0,
         )
 
@@ -139,7 +138,7 @@ def _depth_controls_meta() -> dict[str, list[dict]]:
 
 
 class CockpitEngine:
-    """Background stereo + polytope3d worker holding the latest images and 3D geometry."""
+    """Background stereo + polytope3d worker with per-frame error recovery."""
 
     def __init__(
         self,
@@ -163,7 +162,6 @@ class CockpitEngine:
         self.calib_path = calib_path
         self.port = port
 
-        # Per-depth-matcher settings (shared with modules/depth/tune.py)
         self.depth_settings: dict[str, dict] = tune.default_settings()
         if params.depth_algo in self.depth_settings:
             self.depth_settings[params.depth_algo]["wls"] = params.wls
@@ -218,12 +216,13 @@ class CockpitEngine:
         self._stop.set()
         self._dirty.set()
 
-    def _set_error(self, exc: Exception):
+    def _set_error(self, exc: Exception, where: str = ""):
         traceback.print_exc()
+        prefix = f"{where}: " if where else ""
         with self._lock:
             self._seq += 1
             self.state_payload["seq"] = self._seq
-            self.state_payload["status"] = f"Error (auto-retrying): {exc}"
+            self.state_payload["status"] = f"Error ({prefix}{exc}) — waiting to recover..."
 
     def get_config_meta(self) -> dict:
         with self._lock:
@@ -249,35 +248,59 @@ class CockpitEngine:
                 if algo in self.depth_settings and key in self.depth_settings[algo]:
                     cur = self.depth_settings[algo][key]
                     val = ds.get("value")
-                    if isinstance(cur, bool):
-                        val = bool(val)
-                    elif isinstance(cur, int):
-                        val = int(round(float(val)))
-                    elif isinstance(cur, float):
-                        val = float(val)
-                    else:
-                        val = str(val)
-                    self.depth_settings[algo][key] = val
-                    if key == "wls" and algo == self.params.depth_algo:
-                        self.params.wls = bool(val)
-                    depth_changed = True
+                    try:
+                        if isinstance(cur, bool):
+                            val = bool(val)
+                        elif isinstance(cur, int):
+                            val = int(round(float(val)))
+                        elif isinstance(cur, float):
+                            val = float(val)
+                        else:
+                            val = str(val)
+                        self.depth_settings[algo][key] = val
+                        if key == "wls" and algo == self.params.depth_algo:
+                            self.params.wls = bool(val)
+                        depth_changed = True
+                    except (TypeError, ValueError):
+                        pass
 
             for k, v in updates.items():
                 if k == "depth_setting" or not hasattr(self.params, k):
                     continue
                 cur = getattr(self.params, k)
-                if isinstance(cur, bool):
-                    setattr(self.params, k, bool(v))
-                elif isinstance(cur, int):
-                    setattr(self.params, k, int(round(float(v))))
-                elif isinstance(cur, float):
-                    setattr(self.params, k, float(v))
-                else:
-                    setattr(self.params, k, str(v))
-                if k == "depth_algo":
-                    depth_changed = True
-            if self.params.max_margin < self.params.margin:
-                self.params.max_margin = self.params.margin
+                try:
+                    if isinstance(cur, bool):
+                        setattr(self.params, k, bool(v))
+                    elif isinstance(cur, int):
+                        setattr(self.params, k, int(round(float(v))))
+                    elif isinstance(cur, float):
+                        setattr(self.params, k, float(v))
+                    else:
+                        setattr(self.params, k, str(v))
+                    if k == "depth_algo":
+                        depth_changed = True
+                except (TypeError, ValueError):
+                    continue
+
+            # Safeguard clamps so no slider combination can ever crash the pipeline
+            self.params.stride = max(1, int(self.params.stride))
+            self.params.max_range = max(0.3, float(self.params.max_range))
+            self.params.min_range = max(
+                0.05, min(float(self.params.min_range), self.params.max_range - 0.1)
+            )
+            self.params.voxel_size = max(0.0, float(self.params.voxel_size))
+            self.params.eps = max(0.005, float(self.params.eps))
+            self.params.min_points = max(1, int(self.params.min_points))
+            self.params.outlier_k = max(1, int(self.params.outlier_k))
+            self.params.outlier_std_ratio = max(0.1, float(self.params.outlier_std_ratio))
+            self.params.edge_px = max(0.0, float(self.params.edge_px))
+            self.params.margin = max(0.0, float(self.params.margin))
+            self.params.disp_err = max(0.0, float(self.params.disp_err))
+            self.params.max_margin = max(self.params.margin, float(self.params.max_margin))
+            self.params.too_close = max(0.0, float(self.params.too_close))
+            self.params.body_radius = max(0.0, float(self.params.body_radius))
+            self.params.tracker_hold = max(0, int(self.params.tracker_hold))
+
             out = {
                 "params": asdict(self.params),
                 "depth_settings": {k: dict(v) for k, v in self.depth_settings.items()},
@@ -351,7 +374,8 @@ class CockpitEngine:
                     p.tracker_confirm, p.tracker_hold, config.OBSTACLE_GATE, p.disp_err
                 )
                 self._tracker = t if t.active else None
-            except ValueError:
+            except ValueError as exc:
+                self._set_error(exc, "tracker")
                 self._tracker = None
         return self._tracker
 
@@ -508,13 +532,13 @@ class CockpitEngine:
         return {"pts": pts_out, "lines": lines_out, "hits": hits_out}
 
     def _loop(self):
-        """Auto-recovering outer loop: worker never dies on transient errors."""
         while not self._stop.is_set():
             try:
                 self._loop_impl()
+                return
             except Exception as exc:
-                self._set_error(exc)
-                time.sleep(0.5)
+                self._set_error(exc, "worker")
+                self._stop.wait(timeout=0.5)
 
     def _loop_impl(self):
         if self.mode == "scene":
@@ -528,7 +552,7 @@ class CockpitEngine:
                     try:
                         self._process(self._last_frame, p)
                     except Exception as exc:
-                        self._set_error(exc)
+                        self._set_error(exc, "scene")
         elif self.mode == "recording":
             files = list_sequence(self.recording_dir)
             if not files:
@@ -543,7 +567,7 @@ class CockpitEngine:
                     try:
                         self._process(self._offline_frames[idx], p)
                     except Exception as exc:
-                        self._set_error(exc)
+                        self._set_error(exc, "recording")
                 elif not paused and self._n_frames > 1:
                     time.sleep(0.15)
                     with self._lock:
@@ -571,7 +595,7 @@ class CockpitEngine:
                         )
                         self._process(frame, p, left, right, disp, rect, matcher.num_disparities)
                     except Exception as exc:
-                        self._set_error(exc)
+                        self._set_error(exc, "images")
         else:  # live UDP stream
             rectifier = Rectifier.from_file(self.calib_path, config.ALPHA)
             with Receiver(self.port, config.HOST, config.SOURCE) as rx:
@@ -642,7 +666,7 @@ class CockpitEngine:
                             frame, p, left, right, disp, r, matcher.num_disparities, use_tracker=True
                         )
                     except Exception as exc:
-                        self._set_error(exc)
+                        self._set_error(exc, "frame")
                         time.sleep(0.1)
 
 
@@ -652,39 +676,212 @@ _HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <title>pico2-groundstation — Unified 3D Cockpit</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  body { background: #111317; color: #e6e8ec; height: 100vh; display: flex; overflow: hidden; }
-  #main { flex: 1; display: grid; grid-template-columns: 1.35fr 1fr; grid-template-rows: 1.15fr 0.9fr 0.72fr; gap: 6px; padding: 6px; min-width: 0; }
-  .card { background: #181b21; border: 1px solid #2a2f3a; border-radius: 6px; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
-  .card-hdr { font-size: 11px; font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase; color: #9aa4b2; padding: 4px 8px; background: #1f242d; border-bottom: 1px solid #2a2f3a; display: flex; justify-content: space-between; }
-  .card-body { flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #0e1014; position: relative; min-height: 0; }
+  :root {
+    --bg: #0c0e13;
+    --panel: #141720;
+    --card: #171b24;
+    --card-hdr: #1c212c;
+    --border: #272e3d;
+    --text: #e6eaf2;
+    --muted: #8b95a8;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }
+  body { background: var(--bg); color: var(--text); height: 100vh; width: 100vw; display: flex; overflow: hidden; }
+
+  #main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    grid-template-rows: 1.2fr 0.9fr 0.72fr;
+    gap: 8px;
+    padding: 8px;
+    min-width: 0;
+    min-height: 0;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  }
+  .card-hdr {
+    flex: 0 0 auto;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 6px 10px;
+    background: var(--card-hdr);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .card-body {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: #0a0c10;
+    position: relative;
+    min-height: 0;
+  }
   .card-body img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
   #c3d { width: 100%; height: 100%; display: block; cursor: grab; }
   #c3d:active { cursor: grabbing; }
   #raw-card { grid-column: 1 / span 2; }
-  #sidebar { width: 340px; background: #181b21; border-left: 1px solid #2a2f3a; display: flex; flex-direction: column; overflow-y: auto; padding: 10px; gap: 8px; font-size: 12px; }
-  #status { font-weight: 600; color: #cbd5e1; font-size: 12px; word-break: break-word; }
-  #alert { padding: 6px 8px; border-radius: 5px; font-weight: 700; text-align: center; background: #153522; color: #4ade80; }
-  #alert.danger { background: #4c1111; color: #ff5c5c; }
-  .btn-row { display: flex; gap: 6px; }
-  button { flex: 1; background: #262c38; color: #e6e8ec; border: 1px solid #384152; border-radius: 5px; padding: 6px 8px; font-size: 12px; cursor: pointer; }
-  button:hover { background: #323a4a; }
+
+  #sidebar {
+    flex: 0 0 350px;
+    width: 350px;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+    font-size: 12px;
+  }
+  #sb-top {
+    flex: 0 0 auto;
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+    background: #11141c;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  #sb-scroll {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 10px 12px 18px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  #sb-scroll > * { flex: 0 0 auto; }
+  #sb-scroll::-webkit-scrollbar { width: 6px; }
+  #sb-scroll::-webkit-scrollbar-thumb { background: #2d3546; border-radius: 3px; }
+
+  #status {
+    font-weight: 600;
+    color: #cbd5e1;
+    font-size: 11.5px;
+    line-height: 1.35;
+    padding: 6px 8px;
+    background: #181c26;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+  }
+  #alert {
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 12px;
+    text-align: center;
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    color: #4ade80;
+    font-variant-numeric: tabular-nums;
+  }
+  #alert.danger {
+    background: rgba(239, 68, 68, 0.18);
+    border-color: rgba(239, 68, 68, 0.55);
+    color: #ff6b6b;
+  }
+
+  .btn-row { display: flex; gap: 6px; flex: 0 0 auto; }
+  button {
+    flex: 0 0 auto;
+    height: 32px;
+    width: 100%;
+    background: #232a38;
+    color: var(--text);
+    border: 1px solid #343e52;
+    border-radius: 6px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn-row button { flex: 1 1 0; width: auto; }
+  button:hover { background: #2d3648; border-color: #4a5772; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: var(--accent-hover); }
   button.active { background: #b91c1c; border-color: #ef4444; color: #fff; }
-  details { border: 1px solid #2a2f3a; border-radius: 6px; padding: 6px 8px; background: #14171d; }
-  summary { font-weight: 700; color: #93c5fd; cursor: pointer; user-select: none; margin-bottom: 4px; }
-  .ctrl { display: flex; flex-direction: column; gap: 2px; margin: 6px 0; }
-  .ctrl label { display: flex; justify-content: space-between; color: #cbd5e1; font-size: 11px; }
-  .ctrl input[type=range] { width: 100%; accent-color: #3b82f6; }
-  .ctrl select, .ctrl input[type=text] { background: #222733; color: #e6e8ec; border: 1px solid #384152; border-radius: 4px; padding: 4px; font-size: 12px; }
-  .chk { display: flex; align-items: center; gap: 6px; margin: 5px 0; cursor: pointer; font-size: 11.5px; }
-  .hint { color: #8b95a5; font-size: 10px; line-height: 1.25; }
-  .disabled { opacity: 0.4; pointer-events: none; }
+  button.subtle { height: 28px; font-size: 11px; color: var(--muted); background: #1a1f2b; }
+
+  details {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: #171b24;
+  }
+  summary {
+    font-weight: 700;
+    font-size: 11.5px;
+    letter-spacing: 0.3px;
+    color: #93c5fd;
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  summary::after { content: "▾"; font-size: 11px; color: var(--muted); transition: transform 0.15s; }
+  details:not([open]) summary::after { transform: rotate(-90deg); }
+  details[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #232937; }
+
+  .ctrl { display: flex; flex-direction: column; gap: 3px; margin: 7px 0; }
+  .ctrl label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: #cbd5e1;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+  .ctrl label span:last-child { color: #93c5fd; font-weight: 600; }
+  .ctrl input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .ctrl select, .ctrl input[type=text] {
+    background: #11141c;
+    color: var(--text);
+    border: 1px solid #343e52;
+    border-radius: 5px;
+    padding: 5px 7px;
+    font-size: 12px;
+    height: 30px;
+  }
+  .chk {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 6px 0;
+    cursor: pointer;
+    font-size: 11.5px;
+    color: #d6dce8;
+  }
+  .chk input { accent-color: var(--accent); cursor: pointer; }
+  .hint { color: #7a8599; font-size: 10px; line-height: 1.25; }
+  .disabled { opacity: 0.38; pointer-events: none; }
 </style>
 </head>
 <body>
 <div id="main">
   <div class="card">
-    <div class="card-hdr"><span>Interactive 3D (drag orbit · scroll zoom · shift-drag pan · dblclick reset)</span><span id="pts-info">0 pts</span></div>
+    <div class="card-hdr"><span>Interactive 3D &middot; Drag Orbit &middot; Scroll Zoom &middot; Shift-Drag Pan &middot; DblClick Reset</span><span id="pts-info">0 pts</span></div>
     <div class="card-body"><canvas id="c3d"></canvas></div>
   </div>
   <div class="card">
@@ -706,53 +903,57 @@ _HTML = r"""<!doctype html>
 </div>
 
 <div id="sidebar">
-  <div id="status">Connecting...</div>
-  <div id="alert">Waiting...</div>
-  <div class="btn-row">
-    <button id="btn-pause" onclick="doAction('pause')">Pause</button>
-    <button id="btn-rec" onclick="doAction('record')">Record</button>
+  <div id="sb-top">
+    <div id="status">Connecting...</div>
+    <div id="alert">Waiting...</div>
+    <div class="btn-row">
+      <button id="btn-pause" onclick="doAction('pause')">Pause</button>
+      <button id="btn-rec" onclick="doAction('record')">Record</button>
+    </div>
+    <div class="btn-row" id="step-row" style="display:none;">
+      <button onclick="doAction('prev')">&lt;&lt; Prev</button>
+      <button onclick="doAction('next')">Next &gt;&gt;</button>
+    </div>
+    <button class="primary" onclick="doAction('print')">Print Tuned Config &amp; .env</button>
   </div>
-  <div class="btn-row" id="step-row" style="display:none;">
-    <button onclick="doAction('prev')">&lt;&lt; Prev</button>
-    <button onclick="doAction('next')">Next &gt;&gt;</button>
+
+  <div id="sb-scroll">
+    <details open>
+      <summary>Depth Matcher (Per-Algo)</summary>
+      <div class="ctrl">
+        <label><span>Depth matcher</span></label>
+        <select id="sel-depth-algo"></select>
+      </div>
+      <div id="depth-dynamic-controls"></div>
+      <button class="subtle" style="margin-top:6px;" onclick="resetDepth()">Reset Matcher to .env Defaults</button>
+    </details>
+
+    <details open>
+      <summary>Polytope &amp; Clustering</summary>
+      <div class="ctrl">
+        <label><span>Polytope algorithm</span></label>
+        <select id="sel-algo"></select>
+      </div>
+      <div class="ctrl">
+        <label><span>Cluster method</span></label>
+        <select id="sel-cluster">
+          <option value="euclidean">euclidean</option>
+          <option value="dbscan">dbscan</option>
+        </select>
+      </div>
+      <div id="poly-sliders"></div>
+    </details>
+
+    <details open>
+      <summary>Floor &amp; Outliers</summary>
+      <div id="floor-sliders"></div>
+    </details>
+
+    <details open>
+      <summary>Stereo Margin, Tracker &amp; Safety</summary>
+      <div id="safety-sliders"></div>
+    </details>
   </div>
-  <button onclick="doAction('print')">Print Tuned Config &amp; .env to Terminal</button>
-
-  <details open>
-    <summary>Depth Matcher (Per-Algo)</summary>
-    <div class="ctrl">
-      <label><span>Depth matcher</span></label>
-      <select id="sel-depth-algo"></select>
-    </div>
-    <div id="depth-dynamic-controls"></div>
-    <button style="margin-top:4px;" onclick="resetDepth()">Reset Matcher to .env Defaults</button>
-  </details>
-
-  <details open>
-    <summary>Polytope &amp; Clustering</summary>
-    <div class="ctrl">
-      <label><span>Polytope algorithm</span></label>
-      <select id="sel-algo"></select>
-    </div>
-    <div class="ctrl">
-      <label><span>Cluster method</span></label>
-      <select id="sel-cluster">
-        <option value="euclidean">euclidean</option>
-        <option value="dbscan">dbscan</option>
-      </select>
-    </div>
-    <div id="poly-sliders"></div>
-  </details>
-
-  <details>
-    <summary>Floor &amp; Outliers</summary>
-    <div id="floor-sliders"></div>
-  </details>
-
-  <details>
-    <summary>Stereo Margin, Tracker &amp; Safety</summary>
-    <div id="safety-sliders"></div>
-  </details>
 </div>
 
 <script>
@@ -760,8 +961,9 @@ let meta = null;
 let lastSeq = -1;
 let scene3d = { pts: [], lines: [], hits: [] };
 
-let cam = { yaw: 0.0, pitch: -0.35, dist: 3.2, tx: 0.0, ty: 0.0, tz: 1.8 };
-const defaultCam = () => ({ yaw: 0.0, pitch: -0.35, dist: 3.2, tx: 0.0, ty: 0.0, tz: 1.8 });
+// OpenCV camera frame (X right, Y down, Z forward)
+let cam = { yaw: 0.0, pitch: 0.35, dist: 4.5, tx: 0.0, ty: 0.0, tz: 2.2 };
+function resetCam() { cam = { yaw: 0.0, pitch: 0.35, dist: 4.5, tx: 0.0, ty: 0.0, tz: 2.2 }; draw3d(); }
 
 async function postJSON(url, body) {
   const r = await fetch(url, {
@@ -862,11 +1064,11 @@ function renderDepthControls() {
       div.className = "ctrl" + (disabled ? " disabled" : "");
       div.title = p.help || "";
       const lbl = document.createElement("label");
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = p.label;
       const valSpan = document.createElement("span");
       valSpan.textContent = formatDepthVal(algo, p, p.values[idx]);
-      lbl.append(document.createElement("span"));
-      lbl.firstChild.textContent = p.label;
-      lbl.append(valSpan);
+      lbl.append(nameSpan, valSpan);
       const inp = document.createElement("input");
       inp.type = "range";
       inp.min = 0; inp.max = Math.max(0, p.values.length - 1); inp.step = 1; inp.value = idx;
@@ -965,29 +1167,29 @@ async function init() {
   const polyBox = document.getElementById("poly-sliders");
   addSlider(polyBox, "Min range (m)", "min_range", 0.05, 2.0, 0.05, p.min_range);
   addSlider(polyBox, "Max range (m)", "max_range", 0.5, 10.0, 0.1, p.max_range);
-  addSlider(polyBox, "Cluster eps (m)", "eps", 0.01, 0.30, 0.005, p.eps);
   addSlider(polyBox, "Voxel size (m)", "voxel_size", 0.0, 0.10, 0.005, p.voxel_size);
-  addSlider(polyBox, "Min points", "min_points", 3, 100, 1, p.min_points);
+  addSlider(polyBox, "Cluster eps (m)", "eps", 0.01, 0.30, 0.005, p.eps);
+  addSlider(polyBox, "Min cluster points", "min_points", 3, 60, 1, p.min_points);
 
   const floorBox = document.getElementById("floor-sliders");
   addCheck(floorBox, "Remove floor (RANSAC)", "remove_floor", p.remove_floor);
-  addSlider(floorBox, "Floor thresh (m)", "floor_threshold", 0.005, 0.10, 0.005, p.floor_threshold);
-  addSlider(floorBox, "Floor Z² coeff", "floor_threshold_per_z2", 0.0, 0.05, 0.002, p.floor_threshold_per_z2);
-  addSlider(floorBox, "Max floor tilt (deg)", "floor_max_tilt_deg", 5, 60, 1, p.floor_max_tilt_deg);
+  addSlider(floorBox, "Floor threshold (m)", "floor_threshold", 0.005, 0.10, 0.005, p.floor_threshold);
+  addSlider(floorBox, "Floor thresh / Z²", "floor_threshold_per_z2", 0.0, 0.05, 0.002, p.floor_threshold_per_z2);
+  addSlider(floorBox, "Max floor tilt (deg)", "floor_max_tilt_deg", 5, 60, 5, p.floor_max_tilt_deg);
   addCheck(floorBox, "Range-normalized outliers", "range_normalized", p.range_normalized);
-  addSlider(floorBox, "Outlier k", "outlier_k", 4, 40, 1, p.outlier_k);
+  addSlider(floorBox, "Outlier k", "outlier_k", 4, 40, 2, p.outlier_k);
   addSlider(floorBox, "Outlier std ratio", "outlier_std_ratio", 0.5, 4.0, 0.1, p.outlier_std_ratio);
 
   const safeBox = document.getElementById("safety-sliders");
-  addSlider(safeBox, "Flying-px edge (px)", "edge_px", 0.0, 8.0, 0.25, p.edge_px);
+  addSlider(safeBox, "Flying-px edge (px)", "edge_px", 0.0, 8.0, 0.5, p.edge_px);
   addSlider(safeBox, "Pixel stride", "stride", 1, 4, 1, p.stride);
   addSlider(safeBox, "Base margin (m)", "margin", 0.0, 0.30, 0.01, p.margin);
-  addSlider(safeBox, "Disp err (px)", "disp_err", 0.0, 2.0, 0.05, p.disp_err);
+  addSlider(safeBox, "Disp error (px)", "disp_err", 0.0, 2.0, 0.1, p.disp_err);
   addSlider(safeBox, "Max margin (m)", "max_margin", 0.05, 1.0, 0.05, p.max_margin);
   addSlider(safeBox, "Too-close alarm (m)", "too_close", 0.0, 5.0, 0.1, p.too_close);
   addSlider(safeBox, "Body radius (m)", "body_radius", 0.0, 1.0, 0.05, p.body_radius);
   addText(safeBox, "Tracker confirm (N/M)", "tracker_confirm", p.tracker_confirm);
-  addSlider(safeBox, "Tracker hold (runs)", "tracker_hold", 0, 10, 1, p.tracker_hold);
+  addSlider(safeBox, "Tracker hold (frames)", "tracker_hold", 0, 10, 1, p.tracker_hold);
 
   pollLoop();
 }
@@ -1012,24 +1214,24 @@ async function pollLoop() {
         draw3d();
       }
     } catch (_) {}
-    await new Promise(r => setTimeout(r, 80));
+    await new Promise(r => setTimeout(r, 70));
   }
 }
 
 const canvas = document.getElementById("c3d");
 const ctx = canvas.getContext("2d");
 
-function project(x, y, z, W, H) {
-  let px = x - cam.tx, py = -(y - cam.ty), pz = z - cam.tz;
+function project(x, y, z, w, h) {
+  let px = x - cam.tx, py = y - cam.ty, pz = z - cam.tz;
   const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
-  let rx = cy * px + sy * pz;
-  let rz = -sy * px + cy * pz;
+  let rx = px * cy + pz * sy;
+  let rz = -px * sy + pz * cy;
   const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-  let ry = cp * py - sp * rz;
-  let rz2 = sp * py + cp * rz + cam.dist;
-  if (rz2 <= 0.05) return null;
-  const f = Math.min(W, H) * 0.95;
-  return [W * 0.5 + (rx / rz2) * f, H * 0.5 - (ry / rz2) * f, rz2];
+  let ry = py * cp - rz * sp;
+  rz = py * sp + rz * cp + cam.dist;
+  if (rz <= 0.05) return null;
+  const f = Math.min(w, h) * 0.9;
+  return [w * 0.5 + (rx / rz) * f, h * 0.5 + (ry / rz) * f, rz];
 }
 
 function draw3d() {
@@ -1038,12 +1240,12 @@ function draw3d() {
   const W = Math.max(1, Math.round(rect.width * dpr));
   const H = Math.max(1, Math.round(rect.height * dpr));
   if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
-  ctx.fillStyle = "#0e1014";
+  ctx.fillStyle = "#0a0c10";
   ctx.fillRect(0, 0, W, H);
 
   const o = project(0, 0, 0, W, H);
   if (o) {
-    for (const [ax, col] of [[[0.35, 0, 0], "#ef4444"], [[0, 0.35, 0], "#22c55e"], [[0, 0, 0.35], "#3b82f6"]]) {
+    for (const [ax, col] of [[[0.4, 0, 0], "#ef4444"], [[0, 0.4, 0], "#22c55e"], [[0, 0, 0.4], "#3b82f6"]]) {
       const q = project(ax[0], ax[1], ax[2], W, H);
       if (q) {
         ctx.strokeStyle = col; ctx.lineWidth = 2 * dpr;
@@ -1057,13 +1259,13 @@ function draw3d() {
     const q = project(pt[0], pt[1], pt[2], W, H);
     if (!q) continue;
     ctx.fillStyle = `rgb(${pt[3]},${pt[4]},${pt[5]})`;
-    ctx.fillRect(q[0] - sz * 0.5, q[1] - sz * 0.5, sz, sz);
+    ctx.fillRect(q[0], q[1], sz, sz);
   }
 
   for (const poly of scene3d.lines) {
     const pv = poly.v.map(v => project(v[0], v[1], v[2], W, H));
     ctx.strokeStyle = `rgb(${poly.c[0]},${poly.c[1]},${poly.c[2]})`;
-    ctx.lineWidth = (poly.hit ? 2.6 : 1.4) * dpr;
+    ctx.lineWidth = (poly.hit ? 2.4 : 1.3) * dpr;
     ctx.beginPath();
     for (const [i, j] of poly.e) {
       const a = pv[i], b = pv[j];
@@ -1092,20 +1294,22 @@ window.addEventListener("mousemove", e => {
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   drag.x = e.clientX; drag.y = e.clientY;
   if (drag.shift) {
-    cam.tx -= dx * 0.005 * cam.dist;
-    cam.ty += dy * 0.005 * cam.dist;
+    const s = cam.dist * 0.002;
+    cam.tx -= dx * s * Math.cos(cam.yaw);
+    cam.tz += dx * s * Math.sin(cam.yaw);
+    cam.ty -= dy * s;
   } else {
-    cam.yaw += dx * 0.008;
-    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.008));
+    cam.yaw -= dx * 0.007;
+    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.007));
   }
   draw3d();
 });
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
-  cam.dist = Math.max(0.4, Math.min(20.0, cam.dist * (1 + e.deltaY * 0.0015)));
+  cam.dist = Math.max(0.4, Math.min(25.0, cam.dist * (1 + e.deltaY * 0.0012)));
   draw3d();
 }, { passive: false });
-canvas.addEventListener("dblclick", () => { cam = defaultCam(); draw3d(); });
+canvas.addEventListener("dblclick", resetCam);
 window.addEventListener("resize", draw3d);
 
 init();
