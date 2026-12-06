@@ -6,8 +6,9 @@ Serves a zero-dependency, 100%-offline local web app (http://127.0.0.1:8080) sho
   - Raw Left | Right stereo camera footage
   - Rectified Left + 2D polytope outlines & distances
   - Colour-coded depth / disparity map
-Right sidebar exposes EVERY depth, preprocessing, floor, clustering, polytope, margin, tracker,
-and safety parameter live without relaunching.
+Right sidebar dynamically exposes EVERY per-matcher depth parameter from modules/depth/tune.py
+(sgbm, census-sgm, elas, hitnet, crestereo + WLS) alongside EVERY polytope3d preprocessing,
+floor, clustering, polytope, margin, tracker, and safety parameter live without relaunching.
 """
 
 import json
@@ -36,22 +37,17 @@ from polytope3d.viewer import polytope_wireframe
 
 from . import config, obstacles
 from .depth import ALGORITHMS as DEPTH_ALGOS
-from .depth import create as create_matcher
+from .depth import tune
 from .depth.cli import colorize as colorize_disp
-from .depth.wls import WLS
 from .receiver import Receiver
 from .rectify import DEFAULT_CALIB, Rectification, Rectifier
 
 
 @dataclass
 class LiveParams:
-    # Depth matcher
+    # Active depth matcher name (its per-matcher settings live in CockpitEngine.depth_settings)
     depth_algo: str = config.DEPTH_ALGO
-    num_disparities: int = config.NUM_DISPARITIES
     wls: bool = config.WLS
-    wls_lambda: float = config.WLS_LAMBDA
-    wls_sigma: float = config.WLS_SIGMA
-    wls_fill: bool = config.WLS_FILL
     # Polytope3D pipeline
     algo: str = config.OBSTACLE_ALGO
     cluster_method: str = "euclidean"
@@ -119,6 +115,29 @@ def _placeholder_bgr(text: str, w: int = 320, h: int = 240) -> np.ndarray:
     return img
 
 
+def _depth_controls_meta() -> dict[str, list[dict]]:
+    """Serialize tune.controls(algo) for every depth matcher so the browser builds exact controls."""
+    out: dict[str, list[dict]] = {}
+    for algo in DEPTH_ALGOS:
+        items = []
+        for p in tune.controls(algo):
+            is_bool = len(p.values) == 2 and all(isinstance(v, bool) for v in p.values)
+            is_str = any(isinstance(v, str) for v in p.values)
+            kind = "bool" if is_bool else "select" if is_str else "slider"
+            items.append(
+                {
+                    "key": p.key,
+                    "env": p.env,
+                    "label": tune.LABELS.get(p.key, p.key),
+                    "help": tune.HELP.get(p.key, ""),
+                    "kind": kind,
+                    "values": list(p.values),
+                }
+            )
+        out[algo] = items
+    return out
+
+
 class CockpitEngine:
     """Background stereo + polytope3d worker holding the latest images and 3D geometry."""
 
@@ -144,9 +163,17 @@ class CockpitEngine:
         self.calib_path = calib_path
         self.port = port
 
+        # Per-depth-matcher settings (shared with modules/depth/tune.py)
+        self.depth_settings: dict[str, dict] = tune.default_settings()
+        if params.depth_algo in self.depth_settings:
+            self.depth_settings[params.depth_algo]["wls"] = params.wls
+        self._matcher_cache: dict = {}
+
         self._lock = threading.Lock()
         self._dirty = threading.Event()
         self._dirty.set()
+        self._depth_dirty = threading.Event()
+        self._depth_dirty.set()
         self._stop = threading.Event()
         self._paused = False
         self._recording = record_dir is not None
@@ -154,13 +181,13 @@ class CockpitEngine:
         self._frame_idx = 0
         self._n_frames = 1
         self._seq = 0
-        self._matcher_key = None
         self._tracker_key = None
         self._tracker = None
 
         self._last_frame: DepthFrame | None = None
         self._last_left: np.ndarray | None = None
         self._last_right: np.ndarray | None = None
+        self._last_missing = None
         self._last_disp: np.ndarray | None = None
         self._last_rect: Rectification | None = None
         self._offline_frames: list[DepthFrame] = []
@@ -205,15 +232,38 @@ class CockpitEngine:
                 "params": asdict(self.params),
                 "algos": list(ALL_ALGORITHMS),
                 "depth_algos": list(DEPTH_ALGOS),
+                "depth_controls": _depth_controls_meta(),
+                "depth_settings": {k: dict(v) for k, v in self.depth_settings.items()},
                 "paused": self._paused,
                 "recording": self._recording,
                 "n_frames": self._n_frames,
             }
 
     def update_params(self, updates: dict) -> dict:
+        depth_changed = False
         with self._lock:
+            ds = updates.get("depth_setting")
+            if isinstance(ds, dict):
+                algo = str(ds.get("algo", self.params.depth_algo))
+                key = str(ds.get("key", ""))
+                if algo in self.depth_settings and key in self.depth_settings[algo]:
+                    cur = self.depth_settings[algo][key]
+                    val = ds.get("value")
+                    if isinstance(cur, bool):
+                        val = bool(val)
+                    elif isinstance(cur, int):
+                        val = int(round(float(val)))
+                    elif isinstance(cur, float):
+                        val = float(val)
+                    else:
+                        val = str(val)
+                    self.depth_settings[algo][key] = val
+                    if key == "wls" and algo == self.params.depth_algo:
+                        self.params.wls = bool(val)
+                    depth_changed = True
+
             for k, v in updates.items():
-                if not hasattr(self.params, k):
+                if k == "depth_setting" or not hasattr(self.params, k):
                     continue
                 cur = getattr(self.params, k)
                 if isinstance(cur, bool):
@@ -224,9 +274,16 @@ class CockpitEngine:
                     setattr(self.params, k, float(v))
                 else:
                     setattr(self.params, k, str(v))
+                if k == "depth_algo":
+                    depth_changed = True
             if self.params.max_margin < self.params.margin:
                 self.params.max_margin = self.params.margin
-            out = asdict(self.params)
+            out = {
+                "params": asdict(self.params),
+                "depth_settings": {k: dict(v) for k, v in self.depth_settings.items()},
+            }
+        if depth_changed:
+            self._depth_dirty.set()
         self._dirty.set()
         return out
 
@@ -248,14 +305,20 @@ class CockpitEngine:
             elif name == "next" and self._n_frames > 0:
                 self._frame_idx = (self._frame_idx + 1) % self._n_frames
                 self._dirty.set()
+            elif name == "reset_depth":
+                self.depth_settings[self.params.depth_algo] = tune.default_settings()[
+                    self.params.depth_algo
+                ]
+                self._depth_dirty.set()
+                self._dirty.set()
             elif name == "print":
                 p = replace(self.params)
+                ds = dict(self.depth_settings[p.depth_algo])
                 print("\n--- Tuned PipelineConfig ---")
                 print(p.to_pipeline_config())
                 print("\n--- Paste into .env ---")
-                print(f"GCS_DEPTH_ALGO={p.depth_algo}")
-                print(f"GCS_NUM_DISPARITIES={p.num_disparities}")
-                print(f"GCS_WLS={'true' if p.wls else 'false'}")
+                for line in tune.env_lines(p.depth_algo, ds):
+                    print(line)
                 print(f"GCS_OBSTACLE_ALGO={p.algo}")
                 print(f"GCS_OBSTACLE_MAX_RANGE={p.max_range:.2f}")
                 print(f"GCS_OBSTACLE_FLOOR={'true' if p.remove_floor else 'false'}")
@@ -265,17 +328,19 @@ class CockpitEngine:
                 print(f"GCS_OBSTACLE_DISP_ERR={p.disp_err:.2f}")
                 print(f"GCS_OBSTACLE_MAX_MARGIN={p.max_margin:.2f}")
                 print(f"GCS_OBSTACLE_TOO_CLOSE={p.too_close:.2f}")
-                print(f"GCS_OBSTACLE_BODY_RADIUS={p.body_radius:.2f}\n")
+                print(f"GCS_OBSTACLE_BODY_RADIUS={p.body_radius:.2f}")
+                print(f"GCS_OBSTACLE_CONFIRM={p.tracker_confirm}")
+                print(f"GCS_OBSTACLE_HOLD={p.tracker_hold}\n")
             self.state_payload["paused"] = self._paused
             self.state_payload["recording"] = self._recording
-            return {"paused": self._paused, "recording": self._recording}
+            return {
+                "paused": self._paused,
+                "recording": self._recording,
+                "depth_settings": {k: dict(v) for k, v in self.depth_settings.items()},
+            }
 
-    def _make_matcher(self, p: LiveParams):
-        nd = max(16, int(round(p.num_disparities / 16)) * 16)
-        m = create_matcher(p.depth_algo, num_disparities=nd)
-        if p.wls:
-            m = WLS(m, p.wls_lambda, p.wls_sigma, p.wls_fill)
-        return m
+    def _get_matcher(self, algo: str, ds: dict):
+        return tune.build_matcher(algo, ds, self._matcher_cache)
 
     def _get_tracker(self, p: LiveParams):
         key = (p.tracker_confirm, p.tracker_hold, p.disp_err)
@@ -351,7 +416,10 @@ class CockpitEngine:
         scene3d = self._pack_3d(frame, result, report, p)
         ms = obstacles.total_ms(result)
         idx_txt = f" [{self._frame_idx + 1}/{self._n_frames}]" if self.mode == "recording" else ""
-        status = f"{self.mode}{idx_txt} | {p.algo} | {len(result.obstacles)} obs | {ms:.0f} ms"
+        status = (
+            f"{self.mode}{idx_txt} | {p.depth_algo} -> {p.algo} | "
+            f"{len(result.obstacles)} obs | {ms:.0f} ms"
+        )
         if report and report.too_close:
             alert = obstacles.alert_text(report)
             too_close = True
@@ -403,7 +471,14 @@ class CockpitEngine:
             cols = obstacles.distance_colors(sub[:, 2], p.max_range)
             for (x, y, z), (b, g, r) in zip(sub, cols):
                 pts_out.append(
-                    [round(float(x), 3), round(float(y), 3), round(float(z), 3), int(r), int(g), int(b)]
+                    [
+                        round(float(x), 3),
+                        round(float(y), 3),
+                        round(float(z), 3),
+                        int(r),
+                        int(g),
+                        int(b),
+                    ]
                 )
 
         hit_ids = {(h.obstacle_id, h.part_id) for h in report.hits} if report else set()
@@ -482,24 +557,14 @@ class CockpitEngine:
                 raise FileNotFoundError(f"Could not read images: {self.images}")
             rect = Rectifier.from_file(self.calib_path, config.ALPHA).at(left_raw.shape[::-1])
             left, right = rect.rectify(left_raw, right_raw)
-            matcher = None
             while not self._stop.is_set():
                 if self._dirty.wait(timeout=0.1):
                     self._dirty.clear()
                     with self._lock:
                         p = replace(self.params)
+                        ds = dict(self.depth_settings[p.depth_algo])
                     try:
-                        mkey = (
-                            p.depth_algo,
-                            p.num_disparities,
-                            p.wls,
-                            p.wls_lambda,
-                            p.wls_sigma,
-                            p.wls_fill,
-                        )
-                        if matcher is None or mkey != self._matcher_key:
-                            matcher = self._make_matcher(p)
-                            self._matcher_key = mkey
+                        matcher = self._get_matcher(p.depth_algo, ds)
                         disp = matcher.compute(left, right)
                         frame = obstacles.to_depth_frame(
                             disp, rect, edge_px=p.edge_px, stride=p.stride
@@ -509,7 +574,6 @@ class CockpitEngine:
                         self._set_error(exc)
         else:  # live UDP stream
             rectifier = Rectifier.from_file(self.calib_path, config.ALPHA)
-            matcher = None
             with Receiver(self.port, config.HOST, config.SOURCE) as rx:
                 while not self._stop.is_set():
                     try:
@@ -517,24 +581,21 @@ class CockpitEngine:
                             paused = self._paused
                             rec_on, rec_dir = self._recording, self._record_dir
                             p = replace(self.params)
-                        mkey = (
-                            p.depth_algo,
-                            p.num_disparities,
-                            p.wls,
-                            p.wls_lambda,
-                            p.wls_sigma,
-                            p.wls_fill,
-                        )
-                        if matcher is None or mkey != self._matcher_key:
-                            matcher = self._make_matcher(p)
-                            self._matcher_key = mkey
+                            ds = dict(self.depth_settings[p.depth_algo])
+                        matcher = self._get_matcher(p.depth_algo, ds)
                         if paused:
                             if (
                                 self._dirty.is_set()
-                                and self._last_disp is not None
+                                and self._last_left is not None
+                                and self._last_right is not None
                                 and self._last_rect is not None
                             ):
                                 self._dirty.clear()
+                                if self._depth_dirty.is_set() or self._last_disp is None:
+                                    self._depth_dirty.clear()
+                                    self._last_disp = matcher.compute(
+                                        self._last_left, self._last_right, self._last_missing
+                                    )
                                 frame = obstacles.to_depth_frame(
                                     self._last_disp,
                                     self._last_rect,
@@ -560,12 +621,9 @@ class CockpitEngine:
                         left, right = r.rectify(pair.left.image, pair.right.image)
                         missing = r.rectify_missing(pair.left.missing, pair.right.missing)
                         disp = matcher.compute(left, right, missing)
-                        self._last_left, self._last_right, self._last_disp, self._last_rect = (
-                            left,
-                            right,
-                            disp,
-                            r,
-                        )
+                        self._depth_dirty.clear()
+                        self._last_left, self._last_right, self._last_missing = left, right, missing
+                        self._last_disp, self._last_rect = disp, r
                         if rec_on and rec_dir is not None:
                             rec_frame = obstacles.to_depth_frame(
                                 disp, r, pair.frame_id, pair.left.t_capture_us, edge_px=0.0, stride=1
@@ -604,7 +662,7 @@ _HTML = r"""<!doctype html>
   #c3d { width: 100%; height: 100%; display: block; cursor: grab; }
   #c3d:active { cursor: grabbing; }
   #raw-card { grid-column: 1 / span 2; }
-  #sidebar { width: 325px; background: #181b21; border-left: 1px solid #2a2f3a; display: flex; flex-direction: column; overflow-y: auto; padding: 10px; gap: 8px; font-size: 12px; }
+  #sidebar { width: 340px; background: #181b21; border-left: 1px solid #2a2f3a; display: flex; flex-direction: column; overflow-y: auto; padding: 10px; gap: 8px; font-size: 12px; }
   #status { font-weight: 600; color: #cbd5e1; font-size: 12px; word-break: break-word; }
   #alert { padding: 6px 8px; border-radius: 5px; font-weight: 700; text-align: center; background: #153522; color: #4ade80; }
   #alert.danger { background: #4c1111; color: #ff5c5c; }
@@ -619,6 +677,8 @@ _HTML = r"""<!doctype html>
   .ctrl input[type=range] { width: 100%; accent-color: #3b82f6; }
   .ctrl select, .ctrl input[type=text] { background: #222733; color: #e6e8ec; border: 1px solid #384152; border-radius: 4px; padding: 4px; font-size: 12px; }
   .chk { display: flex; align-items: center; gap: 6px; margin: 5px 0; cursor: pointer; font-size: 11.5px; }
+  .hint { color: #8b95a5; font-size: 10px; line-height: 1.25; }
+  .disabled { opacity: 0.4; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -633,263 +693,420 @@ _HTML = r"""<!doctype html>
   </div>
   <div class="card">
     <div class="card-hdr"><span>Camera + 2D Polytopes</span></div>
-    <div class="card-body"><img id="img-cam" alt="camera"></div>
+    <div class="card-body"><img id="img-cam" alt="cam"></div>
   </div>
   <div class="card">
     <div class="card-hdr"><span>Colour Depth / Disparity</span></div>
     <div class="card-body"><img id="img-depth" alt="depth"></div>
   </div>
   <div class="card" id="raw-card">
-    <div class="card-hdr"><span>Raw Stereo Footage (Left | Right)</span></div>
+    <div class="card-hdr"><span>Raw Stereo Pair (Left | Right)</span></div>
     <div class="card-body"><img id="img-raw" alt="raw"></div>
   </div>
 </div>
 
 <div id="sidebar">
   <div id="status">Connecting...</div>
-  <div id="alert">Clearance: --</div>
+  <div id="alert">Waiting...</div>
   <div class="btn-row">
-    <button id="btn-pause" onclick="sendAction('pause')">Pause</button>
-    <button id="btn-record" onclick="sendAction('record')">Record</button>
+    <button id="btn-pause" onclick="doAction('pause')">Pause</button>
+    <button id="btn-rec" onclick="doAction('record')">Record</button>
   </div>
-  <div class="btn-row" id="row-step" style="display:none">
-    <button onclick="sendAction('prev')">&laquo; Prev</button>
-    <button onclick="sendAction('next')">Next &raquo;</button>
+  <div class="btn-row" id="step-row" style="display:none;">
+    <button onclick="doAction('prev')">&lt;&lt; Prev</button>
+    <button onclick="doAction('next')">Next &gt;&gt;</button>
   </div>
-  <div class="btn-row">
-    <button onclick="resetCam()">Reset 3D View</button>
-    <button onclick="sendAction('print')">Print Config</button>
-  </div>
+  <button onclick="doAction('print')">Print Tuned Config &amp; .env to Terminal</button>
 
   <details open>
-    <summary>Depth Matcher</summary>
-    <div class="ctrl"><label>Depth algorithm</label><select id="p-depth_algo"></select></div>
-    <div class="ctrl"><label><span>Num disparities (px)</span><span id="v-num_disparities"></span></label><input type="range" id="p-num_disparities" min="16" max="128" step="16"></div>
-    <label class="chk"><input type="checkbox" id="p-wls"> WLS edge-aware filter</label>
-    <div class="ctrl"><label><span>WLS lambda</span><span id="v-wls_lambda"></span></label><input type="range" id="p-wls_lambda" min="1000" max="20000" step="500"></div>
-    <div class="ctrl"><label><span>WLS sigma</span><span id="v-wls_sigma"></span></label><input type="range" id="p-wls_sigma" min="0.5" max="3.0" step="0.1"></div>
-    <label class="chk"><input type="checkbox" id="p-wls_fill"> WLS fill holes</label>
+    <summary>Depth Matcher (Per-Algo)</summary>
+    <div class="ctrl">
+      <label><span>Depth matcher</span></label>
+      <select id="sel-depth-algo"></select>
+    </div>
+    <div id="depth-dynamic-controls"></div>
+    <button style="margin-top:4px;" onclick="resetDepth()">Reset Matcher to .env Defaults</button>
   </details>
 
   <details open>
-    <summary>Polytope &amp; Pipeline</summary>
-    <div class="ctrl"><label>Polytope algorithm</label><select id="p-algo"></select></div>
-    <div class="ctrl"><label>Clustering method</label><select id="p-cluster_method"><option value="euclidean">euclidean</option><option value="dbscan">dbscan</option></select></div>
-    <div class="ctrl"><label><span>Min range (m)</span><span id="v-min_range"></span></label><input type="range" id="p-min_range" min="0.1" max="2.0" step="0.05"></div>
-    <div class="ctrl"><label><span>Max range (m)</span><span id="v-max_range"></span></label><input type="range" id="p-max_range" min="0.5" max="10.0" step="0.1"></div>
-    <div class="ctrl"><label><span>Voxel size (m)</span><span id="v-voxel_size"></span></label><input type="range" id="p-voxel_size" min="0.0" max="0.10" step="0.005"></div>
-    <div class="ctrl"><label><span>Cluster eps (m)</span><span id="v-eps"></span></label><input type="range" id="p-eps" min="0.02" max="0.30" step="0.005"></div>
-    <div class="ctrl"><label><span>Min cluster points</span><span id="v-min_points"></span></label><input type="range" id="p-min_points" min="4" max="60" step="1"></div>
-    <div class="ctrl"><label><span>Outlier k</span><span id="v-outlier_k"></span></label><input type="range" id="p-outlier_k" min="4" max="40" step="1"></div>
-    <div class="ctrl"><label><span>Outlier std ratio</span><span id="v-outlier_std_ratio"></span></label><input type="range" id="p-outlier_std_ratio" min="0.5" max="4.0" step="0.1"></div>
-    <label class="chk"><input type="checkbox" id="p-range_normalized"> Range-normalized outliers</label>
-    <label class="chk"><input type="checkbox" id="p-remove_floor"> Remove floor (RANSAC)</label>
-    <div class="ctrl"><label><span>Floor threshold (m)</span><span id="v-floor_threshold"></span></label><input type="range" id="p-floor_threshold" min="0.005" max="0.10" step="0.005"></div>
-    <div class="ctrl"><label><span>Floor tol / Z&sup2;</span><span id="v-floor_threshold_per_z2"></span></label><input type="range" id="p-floor_threshold_per_z2" min="0.0" max="0.03" step="0.001"></div>
-    <div class="ctrl"><label><span>Floor max tilt (&deg;)</span><span id="v-floor_max_tilt_deg"></span></label><input type="range" id="p-floor_max_tilt_deg" min="5" max="60" step="1"></div>
+    <summary>Polytope &amp; Clustering</summary>
+    <div class="ctrl">
+      <label><span>Polytope algorithm</span></label>
+      <select id="sel-algo"></select>
+    </div>
+    <div class="ctrl">
+      <label><span>Cluster method</span></label>
+      <select id="sel-cluster">
+        <option value="euclidean">euclidean</option>
+        <option value="dbscan">dbscan</option>
+      </select>
+    </div>
+    <div id="poly-sliders"></div>
   </details>
 
   <details>
-    <summary>Stereo Filter, Safety &amp; Tracker</summary>
-    <div class="ctrl"><label><span>Flying-px edge (px)</span><span id="v-edge_px"></span></label><input type="range" id="p-edge_px" min="0.0" max="8.0" step="0.5"></div>
-    <div class="ctrl"><label><span>Pixel stride</span><span id="v-stride"></span></label><input type="range" id="p-stride" min="1" max="4" step="1"></div>
-    <div class="ctrl"><label><span>Base margin (m)</span><span id="v-margin"></span></label><input type="range" id="p-margin" min="0.0" max="0.30" step="0.01"></div>
-    <div class="ctrl"><label><span>Disparity err (px)</span><span id="v-disp_err"></span></label><input type="range" id="p-disp_err" min="0.0" max="2.0" step="0.05"></div>
-    <div class="ctrl"><label><span>Max margin (m)</span><span id="v-max_margin"></span></label><input type="range" id="p-max_margin" min="0.05" max="1.0" step="0.05"></div>
-    <div class="ctrl"><label><span>Too-close alarm (m)</span><span id="v-too_close"></span></label><input type="range" id="p-too_close" min="0.0" max="5.0" step="0.1"></div>
-    <div class="ctrl"><label><span>Body radius (m)</span><span id="v-body_radius"></span></label><input type="range" id="p-body_radius" min="0.0" max="1.0" step="0.05"></div>
-    <div class="ctrl"><label>Tracker confirm (N/M)</label><input type="text" id="p-tracker_confirm"></div>
-    <div class="ctrl"><label><span>Tracker hold frames</span><span id="v-tracker_hold"></span></label><input type="range" id="p-tracker_hold" min="0" max="15" step="1"></div>
+    <summary>Floor &amp; Outliers</summary>
+    <div id="floor-sliders"></div>
+  </details>
+
+  <details>
+    <summary>Stereo Margin, Tracker &amp; Safety</summary>
+    <div id="safety-sliders"></div>
   </details>
 </div>
 
 <script>
+let meta = null;
+let lastSeq = -1;
+let scene3d = { pts: [], lines: [], hits: [] };
+
+let cam = { yaw: 0.0, pitch: -0.35, dist: 3.2, tx: 0.0, ty: 0.0, tz: 1.8 };
+const defaultCam = () => ({ yaw: 0.0, pitch: -0.35, dist: 3.2, tx: 0.0, ty: 0.0, tz: 1.8 });
+
+async function postJSON(url, body) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return r.json();
+}
+
+async function setParam(key, val) {
+  const res = await postJSON("/api/params", { [key]: val });
+  if (meta && res.params) meta.params = res.params;
+  if (meta && res.depth_settings) meta.depth_settings = res.depth_settings;
+}
+
+async function setDepthSetting(algo, key, val) {
+  const res = await postJSON("/api/params", { depth_setting: { algo, key, value: val } });
+  if (meta && res.depth_settings) meta.depth_settings = res.depth_settings;
+  if (key === "wls") renderDepthControls();
+}
+
+async function doAction(name) {
+  const res = await postJSON("/api/action", { name });
+  if (res.paused !== undefined) {
+    const b = document.getElementById("btn-pause");
+    b.textContent = res.paused ? "Resume" : "Pause";
+    b.classList.toggle("active", res.paused);
+  }
+  if (res.recording !== undefined) {
+    const b = document.getElementById("btn-rec");
+    b.textContent = res.recording ? "Stop Rec" : "Record";
+    b.classList.toggle("active", res.recording);
+  }
+  if (res.depth_settings && meta) {
+    meta.depth_settings = res.depth_settings;
+    renderDepthControls();
+  }
+}
+
+async function resetDepth() { await doAction("reset_depth"); }
+
+function formatDepthVal(algo, p, v) {
+  if (typeof v === "boolean") return v ? "on" : "off";
+  if (algo === "sgbm" && (p.key === "P1" || p.key === "P2") && v === 0) {
+    const bs = meta.depth_settings[algo].block_size || 5;
+    return `auto (${(p.key === "P1" ? 8 : 32) * bs * bs})`;
+  }
+  if ((p.key === "lr_max_diff" && v < 0) || ((p.key === "uniqueness" || p.key === "speckle_size") && v === 0)) {
+    return "off";
+  }
+  return String(v);
+}
+
+function renderDepthControls() {
+  const box = document.getElementById("depth-dynamic-controls");
+  box.innerHTML = "";
+  const algo = meta.params.depth_algo;
+  const ctrls = meta.depth_controls[algo] || [];
+  const cur = meta.depth_settings[algo] || {};
+  const wlsOn = !!cur.wls;
+
+  for (const p of ctrls) {
+    const disabled = p.key.startsWith("wls_") && !wlsOn;
+    const val = cur[p.key];
+    if (p.kind === "bool") {
+      const wrap = document.createElement("label");
+      wrap.className = "chk" + (disabled ? " disabled" : "");
+      wrap.title = p.help || "";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = !!val;
+      cb.onchange = () => setDepthSetting(algo, p.key, cb.checked);
+      wrap.append(cb, document.createTextNode(p.label));
+      box.append(wrap);
+    } else if (p.kind === "select") {
+      const div = document.createElement("div");
+      div.className = "ctrl" + (disabled ? " disabled" : "");
+      div.title = p.help || "";
+      const lbl = document.createElement("label");
+      lbl.innerHTML = `<span>${p.label}</span><span>${val}</span>`;
+      const sel = document.createElement("select");
+      for (const opt of p.values) {
+        const o = document.createElement("option");
+        o.value = opt; o.textContent = opt;
+        if (opt === val) o.selected = true;
+        sel.append(o);
+      }
+      sel.onchange = () => {
+        lbl.lastChild.textContent = sel.value;
+        setDepthSetting(algo, p.key, sel.value);
+      };
+      div.append(lbl, sel);
+      box.append(div);
+    } else {
+      const idx = Math.max(0, p.values.indexOf(val));
+      const div = document.createElement("div");
+      div.className = "ctrl" + (disabled ? " disabled" : "");
+      div.title = p.help || "";
+      const lbl = document.createElement("label");
+      const valSpan = document.createElement("span");
+      valSpan.textContent = formatDepthVal(algo, p, p.values[idx]);
+      lbl.append(document.createElement("span"));
+      lbl.firstChild.textContent = p.label;
+      lbl.append(valSpan);
+      const inp = document.createElement("input");
+      inp.type = "range";
+      inp.min = 0; inp.max = Math.max(0, p.values.length - 1); inp.step = 1; inp.value = idx;
+      inp.oninput = () => {
+        const chosen = p.values[Number(inp.value)];
+        valSpan.textContent = formatDepthVal(algo, p, chosen);
+        setDepthSetting(algo, p.key, chosen);
+      };
+      div.append(lbl, inp);
+      if (p.help) {
+        const h = document.createElement("div");
+        h.className = "hint";
+        h.textContent = p.help;
+        div.append(h);
+      }
+      box.append(div);
+    }
+  }
+}
+
+function addSlider(parent, label, key, min, max, step, val) {
+  const div = document.createElement("div");
+  div.className = "ctrl";
+  const lbl = document.createElement("label");
+  const sp = document.createElement("span");
+  sp.textContent = Number(val).toFixed(step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3);
+  lbl.innerHTML = `<span>${label}</span>`;
+  lbl.append(sp);
+  const inp = document.createElement("input");
+  inp.type = "range";
+  inp.min = min; inp.max = max; inp.step = step; inp.value = val;
+  inp.oninput = () => {
+    sp.textContent = Number(inp.value).toFixed(step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3);
+    setParam(key, Number(inp.value));
+  };
+  div.append(lbl, inp);
+  parent.append(div);
+}
+
+function addCheck(parent, label, key, val) {
+  const lbl = document.createElement("label");
+  lbl.className = "chk";
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = !!val;
+  cb.onchange = () => setParam(key, cb.checked);
+  lbl.append(cb, document.createTextNode(label));
+  parent.append(lbl);
+}
+
+function addText(parent, label, key, val) {
+  const div = document.createElement("div");
+  div.className = "ctrl";
+  const lbl = document.createElement("label");
+  lbl.innerHTML = `<span>${label}</span>`;
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.value = val;
+  inp.onchange = () => setParam(key, inp.value);
+  div.append(lbl, inp);
+  parent.append(div);
+}
+
+async function init() {
+  meta = await (await fetch("/api/config")).json();
+  const p = meta.params;
+  if (meta.mode === "recording") document.getElementById("step-row").style.display = "flex";
+
+  const selD = document.getElementById("sel-depth-algo");
+  for (const a of meta.depth_algos) {
+    const o = document.createElement("option");
+    o.value = a; o.textContent = a;
+    if (a === p.depth_algo) o.selected = true;
+    selD.append(o);
+  }
+  selD.onchange = async () => {
+    meta.params.depth_algo = selD.value;
+    renderDepthControls();
+    await setParam("depth_algo", selD.value);
+  };
+  renderDepthControls();
+
+  const selA = document.getElementById("sel-algo");
+  for (const a of meta.algos) {
+    const o = document.createElement("option");
+    o.value = a; o.textContent = a;
+    if (a === p.algo) o.selected = true;
+    selA.append(o);
+  }
+  selA.onchange = () => setParam("algo", selA.value);
+
+  const selC = document.getElementById("sel-cluster");
+  selC.value = p.cluster_method;
+  selC.onchange = () => setParam("cluster_method", selC.value);
+
+  const polyBox = document.getElementById("poly-sliders");
+  addSlider(polyBox, "Min range (m)", "min_range", 0.05, 2.0, 0.05, p.min_range);
+  addSlider(polyBox, "Max range (m)", "max_range", 0.5, 10.0, 0.1, p.max_range);
+  addSlider(polyBox, "Cluster eps (m)", "eps", 0.01, 0.30, 0.005, p.eps);
+  addSlider(polyBox, "Voxel size (m)", "voxel_size", 0.0, 0.10, 0.005, p.voxel_size);
+  addSlider(polyBox, "Min points", "min_points", 3, 100, 1, p.min_points);
+
+  const floorBox = document.getElementById("floor-sliders");
+  addCheck(floorBox, "Remove floor (RANSAC)", "remove_floor", p.remove_floor);
+  addSlider(floorBox, "Floor thresh (m)", "floor_threshold", 0.005, 0.10, 0.005, p.floor_threshold);
+  addSlider(floorBox, "Floor Z² coeff", "floor_threshold_per_z2", 0.0, 0.05, 0.002, p.floor_threshold_per_z2);
+  addSlider(floorBox, "Max floor tilt (deg)", "floor_max_tilt_deg", 5, 60, 1, p.floor_max_tilt_deg);
+  addCheck(floorBox, "Range-normalized outliers", "range_normalized", p.range_normalized);
+  addSlider(floorBox, "Outlier k", "outlier_k", 4, 40, 1, p.outlier_k);
+  addSlider(floorBox, "Outlier std ratio", "outlier_std_ratio", 0.5, 4.0, 0.1, p.outlier_std_ratio);
+
+  const safeBox = document.getElementById("safety-sliders");
+  addSlider(safeBox, "Flying-px edge (px)", "edge_px", 0.0, 8.0, 0.25, p.edge_px);
+  addSlider(safeBox, "Pixel stride", "stride", 1, 4, 1, p.stride);
+  addSlider(safeBox, "Base margin (m)", "margin", 0.0, 0.30, 0.01, p.margin);
+  addSlider(safeBox, "Disp err (px)", "disp_err", 0.0, 2.0, 0.05, p.disp_err);
+  addSlider(safeBox, "Max margin (m)", "max_margin", 0.05, 1.0, 0.05, p.max_margin);
+  addSlider(safeBox, "Too-close alarm (m)", "too_close", 0.0, 5.0, 0.1, p.too_close);
+  addSlider(safeBox, "Body radius (m)", "body_radius", 0.0, 1.0, 0.05, p.body_radius);
+  addText(safeBox, "Tracker confirm (N/M)", "tracker_confirm", p.tracker_confirm);
+  addSlider(safeBox, "Tracker hold (runs)", "tracker_hold", 0, 10, 1, p.tracker_hold);
+
+  pollLoop();
+}
+
+async function pollLoop() {
+  while (true) {
+    try {
+      const s = await (await fetch("/api/state")).json();
+      if (s.seq !== lastSeq) {
+        lastSeq = s.seq;
+        scene3d = s.scene3d || { pts: [], lines: [], hits: [] };
+        document.getElementById("status").textContent = s.status;
+        const al = document.getElementById("alert");
+        al.textContent = s.alert || "OK";
+        al.classList.toggle("danger", !!s.too_close);
+        document.getElementById("pts-info").textContent = `${scene3d.pts.length} pts`;
+        const q = `?s=${s.seq}`;
+        document.getElementById("img-top").src = "/img/top" + q;
+        document.getElementById("img-cam").src = "/img/cam" + q;
+        document.getElementById("img-depth").src = "/img/depth" + q;
+        document.getElementById("img-raw").src = "/img/raw" + q;
+        draw3d();
+      }
+    } catch (_) {}
+    await new Promise(r => setTimeout(r, 80));
+  }
+}
+
 const canvas = document.getElementById("c3d");
 const ctx = canvas.getContext("2d");
-let scene3d = { pts: [], lines: [], hits: [] };
-let lastSeq = -1;
-const cam = { yaw: -0.35, pitch: -0.25, dist: 4.2, tx: 0, ty: 0.2, tz: 2.2 };
 
-function resetCam() {
-  cam.yaw = -0.35; cam.pitch = -0.25; cam.dist = 4.2;
-  cam.tx = 0; cam.ty = 0.2; cam.tz = 2.2;
-  render3D();
-}
-
-function project(x, y, z, w, h, f) {
-  const rx = x - cam.tx, ry = y - cam.ty, rz = z - cam.tz;
+function project(x, y, z, W, H) {
+  let px = x - cam.tx, py = -(y - cam.ty), pz = z - cam.tz;
   const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
-  const x1 = cy * rx + sy * rz;
-  const z1 = -sy * rx + cy * rz;
+  let rx = cy * px + sy * pz;
+  let rz = -sy * px + cy * pz;
   const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-  const y2 = cp * ry - sp * z1;
-  const z2 = sp * ry + cp * z1;
-  const zc = z2 + cam.dist;
-  if (zc <= 0.08) return null;
-  return [w * 0.5 + (x1 * f) / zc, h * 0.5 + (y2 * f) / zc, zc];
+  let ry = cp * py - sp * rz;
+  let rz2 = sp * py + cp * rz + cam.dist;
+  if (rz2 <= 0.05) return null;
+  const f = Math.min(W, H) * 0.95;
+  return [W * 0.5 + (rx / rz2) * f, H * 0.5 - (ry / rz2) * f, rz2];
 }
 
-function drawSeg(a, b, color, width, w, h, f) {
-  const p = project(a[0], a[1], a[2], w, h, f);
-  const q = project(b[0], b[1], b[2], w, h, f);
-  if (!p || !q) return;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = width;
-  ctx.beginPath();
-  ctx.moveTo(p[0], p[1]);
-  ctx.lineTo(q[0], q[1]);
-  ctx.stroke();
-}
-
-function render3D() {
-  const dpr = window.devicePixelRatio || 1;
+function draw3d() {
   const rect = canvas.getBoundingClientRect();
-  const w = Math.max(1, Math.round(rect.width * dpr));
-  const h = Math.max(1, Math.round(rect.height * dpr));
-  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-  const f = Math.min(w, h) * 0.95;
-
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(1, Math.round(rect.width * dpr));
+  const H = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
   ctx.fillStyle = "#0e1014";
-  ctx.fillRect(0, 0, w, h);
+  ctx.fillRect(0, 0, W, H);
 
-  // Subtle ground reference grid at y = 1.0 m (camera frame Y down)
-  for (let gx = -3; gx <= 3; gx++) drawSeg([gx, 1.0, 0], [gx, 1.0, 6], "#1d222c", dpr, w, h, f);
-  for (let gz = 0; gz <= 6; gz++) drawSeg([-3, 1.0, gz], [3, 1.0, gz], "#1d222c", dpr, w, h, f);
+  const o = project(0, 0, 0, W, H);
+  if (o) {
+    for (const [ax, col] of [[[0.35, 0, 0], "#ef4444"], [[0, 0.35, 0], "#22c55e"], [[0, 0, 0.35], "#3b82f6"]]) {
+      const q = project(ax[0], ax[1], ax[2], W, H);
+      if (q) {
+        ctx.strokeStyle = col; ctx.lineWidth = 2 * dpr;
+        ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+      }
+    }
+  }
 
-  // Camera origin axes (X=red, Y=green, Z=blue)
-  drawSeg([0,0,0], [0.35,0,0], "#ef4444", 2 * dpr, w, h, f);
-  drawSeg([0,0,0], [0,0.35,0], "#22c55e", 2 * dpr, w, h, f);
-  drawSeg([0,0,0], [0,0,0.35], "#3b82f6", 2 * dpr, w, h, f);
-
-  const pts = scene3d.pts || [];
-  const lines = scene3d.lines || [];
-  document.getElementById("pts-info").textContent = `${pts.length} pts · ${lines.length} polys`;
-
-  const bgSz = Math.max(2, 2.2 * dpr);
-  const obsSz = Math.max(3, 3.2 * dpr);
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
-    const q = project(p[0], p[1], p[2], w, h, f);
+  const sz = Math.max(1.5, 2.0 * dpr);
+  for (const pt of scene3d.pts) {
+    const q = project(pt[0], pt[1], pt[2], W, H);
     if (!q) continue;
-    const isBg = (p[3] === 165 && p[4] === 170 && p[5] === 180);
-    const sz = isBg ? bgSz : obsSz;
-    ctx.fillStyle = `rgb(${p[3]},${p[4]},${p[5]})`;
+    ctx.fillStyle = `rgb(${pt[3]},${pt[4]},${pt[5]})`;
     ctx.fillRect(q[0] - sz * 0.5, q[1] - sz * 0.5, sz, sz);
   }
 
-  for (const poly of lines) {
-    const col = `rgb(${poly.c[0]},${poly.c[1]},${poly.c[2]})`;
-    const lw = (poly.hit ? 2.6 : 1.5) * dpr;
-    for (const [i0, i1] of poly.e) drawSeg(poly.v[i0], poly.v[i1], col, lw, w, h, f);
+  for (const poly of scene3d.lines) {
+    const pv = poly.v.map(v => project(v[0], v[1], v[2], W, H));
+    ctx.strokeStyle = `rgb(${poly.c[0]},${poly.c[1]},${poly.c[2]})`;
+    ctx.lineWidth = (poly.hit ? 2.6 : 1.4) * dpr;
+    ctx.beginPath();
+    for (const [i, j] of poly.e) {
+      const a = pv[i], b = pv[j];
+      if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+    }
+    ctx.stroke();
   }
-  for (const hit of (scene3d.hits || [])) {
-    drawSeg([0, 0, 0], hit, "#ffffff", 2 * dpr, w, h, f);
+
+  if (o && scene3d.hits.length) {
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2.0 * dpr;
+    ctx.beginPath();
+    for (const h of scene3d.hits) {
+      const q = project(h[0], h[1], h[2], W, H);
+      if (q) { ctx.moveTo(o[0], o[1]); ctx.lineTo(q[0], q[1]); }
+    }
+    ctx.stroke();
   }
 }
 
 let drag = null;
-canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, shift: e.shiftKey || e.button === 2 }; });
+canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, shift: e.shiftKey }; });
 window.addEventListener("mouseup", () => { drag = null; });
 window.addEventListener("mousemove", e => {
   if (!drag) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   drag.x = e.clientX; drag.y = e.clientY;
   if (drag.shift) {
-    const s = cam.dist * 0.002;
-    cam.tx -= dx * s * Math.cos(cam.yaw);
-    cam.tz += dx * s * Math.sin(cam.yaw);
-    cam.ty -= dy * s;
+    cam.tx -= dx * 0.005 * cam.dist;
+    cam.ty += dy * 0.005 * cam.dist;
   } else {
-    cam.yaw -= dx * 0.007;
-    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.007));
+    cam.yaw += dx * 0.008;
+    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.008));
   }
-  render3D();
+  draw3d();
 });
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
-  cam.dist = Math.max(0.4, Math.min(20.0, cam.dist * (1 + e.deltaY * 0.0012)));
-  render3D();
+  cam.dist = Math.max(0.4, Math.min(20.0, cam.dist * (1 + e.deltaY * 0.0015)));
+  draw3d();
 }, { passive: false });
-canvas.addEventListener("dblclick", resetCam);
-canvas.addEventListener("contextmenu", e => e.preventDefault());
-window.addEventListener("resize", render3D);
-
-let paramTimer = null;
-let pendingUpdates = {};
-function queueParam(k, v) {
-  pendingUpdates[k] = v;
-  clearTimeout(paramTimer);
-  paramTimer = setTimeout(async () => {
-    const body = pendingUpdates;
-    pendingUpdates = {};
-    await fetch("/api/params", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  }, 40);
-}
-
-async function sendAction(name) {
-  const r = await fetch("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: name }) });
-  const d = await r.json();
-  document.getElementById("btn-pause").textContent = d.paused ? "Resume" : "Pause";
-  const br = document.getElementById("btn-record");
-  br.textContent = d.recording ? "Stop Rec" : "Record";
-  br.classList.toggle("active", d.recording);
-}
-
-async function init() {
-  const meta = await (await fetch("/api/meta")).json();
-  if (meta.mode === "recording") document.getElementById("row-step").style.display = "flex";
-  const fillSel = (id, items) => {
-    const sel = document.getElementById(id);
-    sel.innerHTML = items.map(x => `<option value="${x}">${x}</option>`).join("");
-  };
-  fillSel("p-algo", meta.algos);
-  fillSel("p-depth_algo", meta.depth_algos);
-
-  for (const [k, val] of Object.entries(meta.params)) {
-    const el = document.getElementById("p-" + k);
-    if (!el) continue;
-    const lbl = document.getElementById("v-" + k);
-    if (el.type === "checkbox") {
-      el.checked = Boolean(val);
-      el.addEventListener("change", () => queueParam(k, el.checked));
-    } else {
-      el.value = val;
-      if (lbl) lbl.textContent = val;
-      const ev = el.tagName === "SELECT" ? "change" : "input";
-      el.addEventListener(ev, () => {
-        if (lbl) lbl.textContent = el.value;
-        queueParam(k, el.type === "range" ? Number(el.value) : el.value);
-      });
-    }
-  }
-  render3D();
-  poll();
-}
-
-async function poll() {
-  try {
-    const st = await (await fetch("/api/state")).json();
-    if (st.seq !== lastSeq) {
-      lastSeq = st.seq;
-      document.getElementById("status").textContent = st.status;
-      const al = document.getElementById("alert");
-      al.textContent = st.alert || "Clearance: --";
-      al.classList.toggle("danger", Boolean(st.too_close));
-      document.getElementById("btn-pause").textContent = st.paused ? "Resume" : "Pause";
-      const br = document.getElementById("btn-record");
-      br.textContent = st.recording ? "Stop Rec" : "Record";
-      br.classList.toggle("active", Boolean(st.recording));
-      const t = `?s=${st.seq}`;
-      document.getElementById("img-top").src = "/img/top" + t;
-      document.getElementById("img-cam").src = "/img/cam" + t;
-      document.getElementById("img-depth").src = "/img/depth" + t;
-      document.getElementById("img-raw").src = "/img/raw" + t;
-      scene3d = st.scene3d;
-      render3D();
-    }
-  } catch (e) {}
-  setTimeout(poll, 80);
-}
+canvas.addEventListener("dblclick", () => { cam = defaultCam(); draw3d(); });
+window.addEventListener("resize", draw3d);
 
 init();
 </script>
@@ -898,14 +1115,14 @@ init();
 """
 
 
-def run_ui(http_port: int = 8080, open_browser: bool = True, **kwargs) -> None:
+def run_ui(host: str = "127.0.0.1", http_port: int = 8080, open_browser: bool = True, **kwargs) -> None:
     engine = CockpitEngine(**kwargs)
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, _fmt, *_args):
+        def log_message(self, format, *args):
             pass
 
-        def _send(self, body: bytes, ctype: str, status=HTTPStatus.OK):
+        def _send(self, status, ctype, body: bytes):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -916,39 +1133,40 @@ def run_ui(http_port: int = 8080, open_browser: bool = True, **kwargs) -> None:
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/":
-                self._send(_HTML.encode("utf-8"), "text/html; charset=utf-8")
-            elif path == "/api/meta":
-                self._send(json.dumps(engine.get_config_meta()).encode(), "application/json")
+                self._send(HTTPStatus.OK, "text/html; charset=utf-8", _HTML.encode("utf-8"))
+            elif path == "/api/config":
+                self._send(
+                    HTTPStatus.OK, "application/json", json.dumps(engine.get_config_meta()).encode()
+                )
             elif path == "/api/state":
                 with engine._lock:
-                    body = json.dumps(engine.state_payload).encode()
-                self._send(body, "application/json")
+                    payload = json.dumps(engine.state_payload).encode()
+                self._send(HTTPStatus.OK, "application/json", payload)
             elif path.startswith("/img/"):
                 key = path[5:]
                 with engine._lock:
                     jpg = engine.jpegs.get(key)
-                if jpg is not None:
-                    self._send(jpg, "image/jpeg")
+                if jpg is None:
+                    self._send(HTTPStatus.NOT_FOUND, "text/plain", b"not found")
                 else:
-                    self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                    self._send(HTTPStatus.OK, "image/jpeg", jpg)
             else:
-                self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                self._send(HTTPStatus.NOT_FOUND, "text/plain", b"not found")
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length else b"{}"
-            payload = json.loads(raw.decode("utf-8"))
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
             if self.path == "/api/params":
-                out = engine.update_params(payload)
-                self._send(json.dumps(out).encode(), "application/json")
+                out = engine.update_params(body)
+                self._send(HTTPStatus.OK, "application/json", json.dumps(out).encode())
             elif self.path == "/api/action":
-                out = engine.action(payload.get("action", ""))
-                self._send(json.dumps(out).encode(), "application/json")
+                out = engine.action(str(body.get("name", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(out).encode())
             else:
-                self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                self._send(HTTPStatus.NOT_FOUND, "text/plain", b"not found")
 
-    server = ThreadingHTTPServer(("127.0.0.1", http_port), Handler)
-    url = f"http://127.0.0.1:{http_port}"
+    server = ThreadingHTTPServer((host, http_port), Handler)
+    url = f"http://{host}:{http_port}"
     print(f"[ui] Unified 3D Cockpit running at {url}  (Ctrl+C to stop)")
     if open_browser:
         webbrowser.open(url)
