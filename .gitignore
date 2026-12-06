@@ -5,7 +5,7 @@ __pycache__/
 *.pyc
 .vscode/*
 !.vscode/extensions.json
-.env
+#.env
 data/
 scratch/
 .claude/

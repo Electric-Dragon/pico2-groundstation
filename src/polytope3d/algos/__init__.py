@@ -19,9 +19,11 @@ ALGORITHMS = {
 }
 
 MULTI_ALGORITHMS = {"split_obb": fit_split, "vhacd": fit_vhacd}
+ALL_ALGORITHMS = (*ALGORITHMS, *MULTI_ALGORITHMS)
 
 __all__ = [
     "ALGORITHMS",
+    "ALL_ALGORITHMS",
     "MULTI_ALGORITHMS",
     "fit_aabb",
     "fit_hull",
