@@ -6,6 +6,7 @@ Serves a zero-dependency, 100%-offline local web app (http://127.0.0.1:8080) sho
   - Raw Left | Right stereo camera footage
   - Rectified Left + 2D polytope outlines & distances
   - Colour-coded depth / disparity map
+  - Toggleable live Pico UDP link / packet log (pairs/s, drops, incomplete/partial/unpaired/skewed)
 Right sidebar dynamically exposes EVERY per-matcher depth parameter from modules/depth/tune.py
 (sgbm, census-sgm, elas, hitnet, crestereo + WLS) alongside EVERY polytope3d preprocessing,
 floor, clustering, polytope, margin, tracker, and safety parameter live without relaunching.
@@ -16,6 +17,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from http import HTTPStatus
@@ -39,7 +41,7 @@ from . import config, obstacles
 from .depth import ALGORITHMS as DEPTH_ALGOS
 from .depth import tune
 from .depth.cli import colorize as colorize_disp
-from .receiver import Receiver
+from .receiver import Receiver, link_report
 from .rectify import DEFAULT_CALIB, Rectification, Rectifier
 
 
@@ -182,6 +184,18 @@ class CockpitEngine:
         self._tracker_key = None
         self._tracker = None
 
+        # Continuous Pico UDP packet log (1 line/s in live mode)
+        self._link_logs: deque[str] = deque(maxlen=200)
+        self._link_streaming = False
+        if mode == "live":
+            self._link_logs.append(
+                f"[{time.strftime('%H:%M:%S')}] Listening for Pico UDP chunks on {config.HOST}:{port}..."
+            )
+        else:
+            self._link_logs.append(
+                f"[{time.strftime('%H:%M:%S')}] Running in '{mode}' mode (UDP Pico receiver inactive)."
+            )
+
         self._last_frame: DepthFrame | None = None
         self._last_left: np.ndarray | None = None
         self._last_right: np.ndarray | None = None
@@ -223,6 +237,15 @@ class CockpitEngine:
             self._seq += 1
             self.state_payload["seq"] = self._seq
             self.state_payload["status"] = f"Error ({prefix}{exc}) — waiting to recover..."
+            self._link_logs.append(f"[{time.strftime('%H:%M:%S')}] ERROR ({prefix}{exc})")
+
+    def get_logs(self) -> dict:
+        with self._lock:
+            return {
+                "mode": self.mode,
+                "streaming": self._link_streaming,
+                "lines": list(self._link_logs),
+            }
 
     def get_config_meta(self) -> dict:
         with self._lock:
@@ -282,7 +305,6 @@ class CockpitEngine:
                 except (TypeError, ValueError):
                     continue
 
-            # Safeguard clamps so no slider combination can ever crash the pipeline
             self.params.stride = max(1, int(self.params.stride))
             self.params.max_range = max(0.3, float(self.params.max_range))
             self.params.min_range = max(
@@ -328,6 +350,8 @@ class CockpitEngine:
             elif name == "next" and self._n_frames > 0:
                 self._frame_idx = (self._frame_idx + 1) % self._n_frames
                 self._dirty.set()
+            elif name == "clear_logs":
+                self._link_logs.clear()
             elif name == "reset_depth":
                 self.depth_settings[self.params.depth_algo] = tune.default_settings()[
                     self.params.depth_algo
@@ -599,7 +623,28 @@ class CockpitEngine:
         else:  # live UDP stream
             rectifier = Rectifier.from_file(self.calib_path, config.ALPHA)
             with Receiver(self.port, config.HOST, config.SOURCE) as rx:
+                prev_stats = replace(rx.asm.stats)
+                last_log = time.monotonic()
+                pair_count = 0
                 while not self._stop.is_set():
+                    now = time.monotonic()
+                    if now - last_log >= 1.0:
+                        dt = now - last_log
+                        cur_stats = replace(rx.asm.stats)
+                        rate = pair_count / dt
+                        tag = "STREAMING" if pair_count > 0 else "NO FRAMES"
+                        lrep = link_report(cur_stats, prev_stats, dt)
+                        line = (
+                            f"[{time.strftime('%H:%M:%S')}] {tag:9s} {rate:4.1f} pairs/s | "
+                            f"consumer-drop={rx.dropped} | {cur_stats} | {lrep}"
+                        )
+                        with self._lock:
+                            self._link_streaming = pair_count > 0
+                            self._link_logs.append(line)
+                        prev_stats = cur_stats
+                        pair_count = 0
+                        last_log = now
+
                     try:
                         with self._lock:
                             paused = self._paused
@@ -641,6 +686,7 @@ class CockpitEngine:
                         pair = rx.get(timeout=0.05)
                         if pair is None:
                             continue
+                        pair_count += 1
                         r = rectifier.at(pair.left.image.shape[::-1])
                         left, right = r.rectify(pair.left.image, pair.right.image)
                         missing = r.rectify_missing(pair.left.missing, pair.right.missing)
@@ -690,6 +736,7 @@ _HTML = r"""<!doctype html>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }
   body { background: var(--bg); color: var(--text); height: 100vh; width: 100vw; display: flex; overflow: hidden; }
 
+  #main-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   #main {
     flex: 1;
     display: grid;
@@ -738,6 +785,57 @@ _HTML = r"""<!doctype html>
   #c3d { width: 100%; height: 100%; display: block; cursor: grab; }
   #c3d:active { cursor: grabbing; }
   #raw-card { grid-column: 1 / span 2; }
+
+  /* Collapsible live Pico UDP packet log drawer */
+  #log-drawer {
+    display: none;
+    flex: 0 0 185px;
+    height: 185px;
+    margin: 0 8px 8px 8px;
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #log-drawer.open { display: flex; }
+  #log-hdr {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 10px;
+    background: var(--card-hdr);
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  #log-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    margin-left: 8px;
+    background: rgba(239, 68, 68, 0.18);
+    color: #ff6b6b;
+  }
+  #log-badge.ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+  #log-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.45;
+    color: #cbd5e1;
+    white-space: pre;
+  }
+  #log-body::-webkit-scrollbar { width: 6px; }
+  #log-body::-webkit-scrollbar-thumb { background: #2d3546; border-radius: 3px; }
+  .log-hdr-btns { display: flex; gap: 6px; }
+  .log-hdr-btns button { height: 22px; padding: 0 8px; font-size: 10.5px; width: auto; }
 
   #sidebar {
     flex: 0 0 350px;
@@ -879,26 +977,39 @@ _HTML = r"""<!doctype html>
 </style>
 </head>
 <body>
-<div id="main">
-  <div class="card">
-    <div class="card-hdr"><span>Interactive 3D &middot; Drag Orbit &middot; Scroll Zoom &middot; Shift-Drag Pan &middot; DblClick Reset</span><span id="pts-info">0 pts</span></div>
-    <div class="card-body"><canvas id="c3d"></canvas></div>
+<div id="main-wrap">
+  <div id="main">
+    <div class="card">
+      <div class="card-hdr"><span>Interactive 3D &middot; Drag Orbit &middot; Scroll Zoom &middot; Shift-Drag Pan &middot; DblClick Reset</span><span id="pts-info">0 pts</span></div>
+      <div class="card-body"><canvas id="c3d"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr"><span>Top-Down Bird's-Eye</span></div>
+      <div class="card-body"><img id="img-top" alt="top-down"></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr"><span>Camera + 2D Polytopes</span></div>
+      <div class="card-body"><img id="img-cam" alt="cam"></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr"><span>Colour Depth / Disparity</span></div>
+      <div class="card-body"><img id="img-depth" alt="depth"></div>
+    </div>
+    <div class="card" id="raw-card">
+      <div class="card-hdr"><span>Raw Stereo Pair (Left | Right)</span></div>
+      <div class="card-body"><img id="img-raw" alt="raw"></div>
+    </div>
   </div>
-  <div class="card">
-    <div class="card-hdr"><span>Top-Down Bird's-Eye</span></div>
-    <div class="card-body"><img id="img-top" alt="top-down"></div>
-  </div>
-  <div class="card">
-    <div class="card-hdr"><span>Camera + 2D Polytopes</span></div>
-    <div class="card-body"><img id="img-cam" alt="cam"></div>
-  </div>
-  <div class="card">
-    <div class="card-hdr"><span>Colour Depth / Disparity</span></div>
-    <div class="card-body"><img id="img-depth" alt="depth"></div>
-  </div>
-  <div class="card" id="raw-card">
-    <div class="card-hdr"><span>Raw Stereo Pair (Left | Right)</span></div>
-    <div class="card-body"><img id="img-raw" alt="raw"></div>
+
+  <div id="log-drawer">
+    <div id="log-hdr">
+      <div>PICO UDP PACKET LOG <span id="log-badge">NO FRAMES</span></div>
+      <div class="log-hdr-btns">
+        <button onclick="doAction('clear_logs')">Clear</button>
+        <button onclick="toggleLogs()">Hide</button>
+      </div>
+    </div>
+    <div id="log-body"></div>
   </div>
 </div>
 
@@ -914,7 +1025,10 @@ _HTML = r"""<!doctype html>
       <button onclick="doAction('prev')">&lt;&lt; Prev</button>
       <button onclick="doAction('next')">Next &gt;&gt;</button>
     </div>
-    <button class="primary" onclick="doAction('print')">Print Tuned Config &amp; .env</button>
+    <div class="btn-row">
+      <button class="primary" onclick="doAction('print')">Print .env</button>
+      <button id="btn-logs" onclick="toggleLogs()">Pico Link Log</button>
+    </div>
   </div>
 
   <div id="sb-scroll">
@@ -959,11 +1073,33 @@ _HTML = r"""<!doctype html>
 <script>
 let meta = null;
 let lastSeq = -1;
+let logsOpen = false;
 let scene3d = { pts: [], lines: [], hits: [] };
 
 // OpenCV camera frame (X right, Y down, Z forward)
 let cam = { yaw: 0.0, pitch: 0.35, dist: 4.5, tx: 0.0, ty: 0.0, tz: 2.2 };
 function resetCam() { cam = { yaw: 0.0, pitch: 0.35, dist: 4.5, tx: 0.0, ty: 0.0, tz: 2.2 }; draw3d(); }
+
+function toggleLogs() {
+  logsOpen = !logsOpen;
+  document.getElementById("log-drawer").classList.toggle("open", logsOpen);
+  document.getElementById("btn-logs").classList.toggle("active", logsOpen);
+  if (logsOpen) refreshLogs();
+  setTimeout(draw3d, 30);
+}
+
+async function refreshLogs() {
+  try {
+    const d = await (await fetch("/api/logs")).json();
+    const badge = document.getElementById("log-badge");
+    badge.textContent = d.mode !== "live" ? d.mode.toUpperCase() : (d.streaming ? "STREAMING" : "NO FRAMES");
+    badge.classList.toggle("ok", !!d.streaming);
+    const body = document.getElementById("log-body");
+    const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 30;
+    body.textContent = (d.lines || []).join("\n");
+    if (atBottom) body.scrollTop = body.scrollHeight;
+  } catch (_) {}
+}
 
 async function postJSON(url, body) {
   const r = await fetch(url, {
@@ -1002,6 +1138,7 @@ async function doAction(name) {
     meta.depth_settings = res.depth_settings;
     renderDepthControls();
   }
+  if (name === "clear_logs") refreshLogs();
 }
 
 async function resetDepth() { await doAction("reset_depth"); }
@@ -1192,6 +1329,7 @@ async function init() {
   addSlider(safeBox, "Tracker hold (frames)", "tracker_hold", 0, 10, 1, p.tracker_hold);
 
   pollLoop();
+  setInterval(() => { if (logsOpen) refreshLogs(); }, 1000);
 }
 
 async function pollLoop() {
@@ -1346,6 +1484,10 @@ def run_ui(host: str = "127.0.0.1", http_port: int = 8080, open_browser: bool = 
                 with engine._lock:
                     payload = json.dumps(engine.state_payload).encode()
                 self._send(HTTPStatus.OK, "application/json", payload)
+            elif path == "/api/logs":
+                self._send(
+                    HTTPStatus.OK, "application/json", json.dumps(engine.get_logs()).encode()
+                )
             elif path.startswith("/img/"):
                 key = path[5:]
                 with engine._lock:
