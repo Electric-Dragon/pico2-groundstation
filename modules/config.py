@@ -62,15 +62,30 @@ PATTERN: str = _get("GCS_PATTERN", "8x5")
 SQUARE_MM: float | None = _get("GCS_SQUARE_MM", None, float)
 ALPHA: float = _get("GCS_ALPHA", 0.0, float)
 FIX_K3: bool = _get("GCS_FIX_K3", False, _bool)  # hold distortion k3 at 0 in `calibrate solve`
+## `calibrate solve` drops pairs whose error is above this many times the median; 0 = keep all
+CALIB_REJECT: float = _get("GCS_CALIB_REJECT", 2.0, float)
+## warn when the baseline points more than this far off the image x axis (cameras not level)
+CALIB_MAX_TILT_DEG: float = _get("GCS_CALIB_MAX_TILT_DEG", 5.0, float)
 
 ## ---- depth (stereo matching) ----
 DEPTH_ALGO: str = _get("GCS_DEPTH_ALGO", "sgbm")  # sgbm | census-sgm | elas | hitnet | crestereo
 NUM_DISPARITIES: int = _get("GCS_NUM_DISPARITIES", 64, _int)  # search range 0..N-1 px
 SGBM_BLOCK_SIZE: int = _get("GCS_SGBM_BLOCK_SIZE", 5, _int)
+## SGBM penalties, 0 = OpenCV's recommendation from the block size (8*bs^2, 32*bs^2)
+SGBM_P1: int = _get("GCS_SGBM_P1", 0, _int)
+SGBM_P2: int = _get("GCS_SGBM_P2", 0, _int)
+SGBM_UNIQUENESS: int = _get("GCS_SGBM_UNIQUENESS", 10, _int)  # percent, 0 = off
+SGBM_LR_MAX_DIFF: int = _get("GCS_SGBM_LR_MAX_DIFF", 1, _int)  # px, -1 = off
+SGBM_SPECKLE_SIZE: int = _get("GCS_SGBM_SPECKLE_SIZE", 100, _int)  # px, 0 = off
+SGBM_SPECKLE_RANGE: int = _get("GCS_SGBM_SPECKLE_RANGE", 2, _int)  # px
 CENSUS_WINDOW: str = _get("GCS_CENSUS_WINDOW", "9x7")
 SGM_P1: int = _get("GCS_SGM_P1", 10, _int)
 SGM_P2: int = _get("GCS_SGM_P2", 120, _int)
 SGM_PATHS: int = _get("GCS_SGM_PATHS", 8, _int)
+SGM_UNIQUENESS: float = _get("GCS_SGM_UNIQUENESS", 5.0, float)  # percent, 0 = off
+SGM_LR_MAX_DIFF: float = _get("GCS_SGM_LR_MAX_DIFF", 1.0, float)  # px, -1 = off
+SGM_SPECKLE_SIZE: int = _get("GCS_SGM_SPECKLE_SIZE", 100, _int)  # px, 0 = off
+SGM_SPECKLE_RANGE: float = _get("GCS_SGM_SPECKLE_RANGE", 2.0, float)  # px
 ## WLS post-filter (modules/depth/wls.py), off unless GCS_WLS or --wls
 WLS: bool = _get("GCS_WLS", False, _bool)
 WLS_LAMBDA: float = _get("GCS_WLS_LAMBDA", 8000.0, float)  # smoothing strength

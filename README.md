@@ -38,6 +38,7 @@ modules/
     common.py      shared cost-volume helpers (WTA, left/right check, speckles)
     wls.py         optional edge-aware WLS post-filter, wraps any matcher (--wls)
     cli.py         live viewer, also behind main.py
+    tune.py        capture a still burst, then tune matcher settings on it by eye
   obstacles.py   disparity → DepthFrame (metres, rectified intrinsics) → polytope3d; drawing
 main.py          entry point: live depth (same as python -m modules.depth)
 src/polytope3d/  depth image → point cloud → floor removal → clusters → polytopes
@@ -129,7 +130,13 @@ e.g. `uv run modules/calibrate.py ...`.
 
 ```bash
 uv run python -m modules.receiver --show
+uv run python -m modules.receiver --port 5006 --source 192.168.1.42   # override .env for one run
 ```
+
+Every command that listens to the Pico (`receiver`, `calibrate capture`, `rectify`,
+`main.py`, `depth.tune capture`) takes `--port` (`GCS_PORT`), `--host` (address to bind,
+`GCS_HOST`, default `0.0.0.0` = all interfaces) and `--source` (only accept chunks from
+this IP, `GCS_SOURCE`). Each command's `--help` lists the rest.
 
 `incomplete` counts frames lost to dropped chunks, `partial` counts frames used
 anyway with up to `GCS_MAX_MISSING_PCT` % of their rows filled in
@@ -146,13 +153,31 @@ auto-capture, `q` quits. Pairs go to `data/calib/`.
 
 ```bash
 uv run python -m modules.calibrate capture
+uv run python -m modules.calibrate capture --scale 3            # bigger preview window
+uv run python -m modules.calibrate capture --images data/calib2 # save to another folder
+uv run python -m modules.calibrate capture --headless --target 30   # auto-capture, stop at 30
 ```
 
 **3. Solve the calibration.** Writes `data/calib.npz` and `data/rectify_check.png`.
 
 ```bash
 uv run python -m modules.calibrate solve --square-mm 30   # or set GCS_SQUARE_MM
+uv run python -m modules.calibrate solve --show           # also show rectify_check.png in a window
+uv run python -m modules.calibrate solve --images data/calib2 --output data/calib2.npz
 ```
+
+`--pattern` (default `8x5`, `GCS_PATTERN`) and `--images` (default `data/calib/`) work
+for both subcommands. A calibration written elsewhere is used with `--calib PATH` on
+`rectify`, `main.py` and `depth.tune`.
+
+Pairs whose reprojection error is more than `--reject` (`GCS_CALIB_REJECT`, default 2)
+times the median are dropped and the solve is repeated; the log lists them so they can
+be deleted or recaptured (`--reject 0` keeps every pair). Usual causes are a bent paper
+board and a board that moved between the two exposures. The log also gives the right
+camera's offset from the left, and warns when the baseline is more than
+`--max-tilt-deg` (`GCS_CALIB_MAX_TILT_DEG`, 5°) off the image x axis: the lenses aren't
+level, or the solve is poorly constrained. Rectification rotates the images by about
+that angle, which zooms the rectified view in (the log shows the zoom).
 
 If the distortion fit goes wild (a large `k3`, odd focal lengths or baseline), add
 `--fix-k3` (or `GCS_FIX_K3=true`) to hold the r⁶ distortion term at 0.
@@ -175,6 +200,8 @@ uv run main.py --algo elas --num-disparities 48
 
 # learned matchers: download their models once (~50 s; 3 MB + 22 MB kept in data/models/)
 uv run python -m modules.depth.models
+uv run python -m modules.depth.models hitnet          # just one
+uv run python -m modules.depth.models --force         # download again (e.g. a corrupt file)
 uv run main.py --algo hitnet
 uv run main.py --algo crestereo
 
@@ -217,6 +244,32 @@ for each model.
 
 New algorithms go in `modules/depth/<name>.py` as a `StereoMatcher` subclass,
 registered in `ALGORITHMS` in `modules/depth/__init__.py`.
+
+### Tuning the matcher by eye
+
+`modules.depth.tune` tries matchers and settings on a fixed burst of frames, so
+every setting sees the same input:
+
+```bash
+uv run python -m modules.depth.tune capture      # live view; c saves 20 raw pairs to data/tune/<time>/
+uv run python -m modules.depth.tune view         # tune on the newest burst (or pass its folder)
+```
+
+Keep the rig and scene still while capturing. `view` opens one window: the
+rectified left image, the disparity on a fixed colour scale (0 .. num_disparities),
+the flicker map (per-pixel std of the disparity over the burst: on a static scene
+that is pure matcher noise) and a pinned disparity to compare against, with a
+sidebar of algorithm buttons and a slider per setting plus WLS (values shown, amber
+when they differ from `.env`, a tick marks the `.env` value), a description of the
+selected setting, timing, coverage and flicker numbers, and a colour bar in px and
+metres. Hover a pixel for its disparity, distance and flicker. Click or drag the
+sliders, or use the keys: up/down (j/k) select a setting, left/right (h/l) change it,
+1-5 / tab algorithm, space play, n/b frame, f flicker map, p pin the current
+settings (bottom right), u unpin, x swap current and pinned, e print the settings as
+`.env` lines (also written to the burst folder as `tuned-<time>.env`), s snapshot,
+r reset to the `.env` settings, q quit. Only settings with a `GCS_*` variable are
+offered, so everything you find can go in `.env`; ELAS's parameters are constructor defaults.
+`capture --headless --count N` saves one burst and exits (Docker).
 
 ### Calibration tips
 
@@ -342,6 +395,7 @@ uv run python scripts/compare_algos.py --points 20000 --repeats 10
 
 # timings, quality metrics and frame-to-frame jitter per fitter; CSV/JSON + plots
 uv run python scripts/benchmark.py --scene stress --frames 10
+uv run python scripts/benchmark.py --scene stress --sweep   # + noise/dropout sweep
 uv run python scripts/benchmark.py --recording data/run01 --no-floor --range-norm
 
 # interactive Open3D 3D view: M cycles the fitter, N/P step frames, Q quits;
@@ -360,8 +414,10 @@ defaults, including floor removal off, so the 3D view matches the 2D one. Its
 ## Tests and lint
 
 ```bash
-uv run pytest        # polytope3d tests
+uv run pytest                              # polytope3d tests
 uvx ruff check .
+uvx ruff format src tests scripts          # CI fails on unformatted files there
+uvx ruff format --check src tests scripts  # what CI runs
 ```
 
 CI (`.github/workflows/ci.yml`) runs `ruff check` and `ruff format --check` on
@@ -390,6 +446,9 @@ docker compose run --rm --service-ports gcs python -m modules.rectify --headless
 
 # depth: logs, and rewrites data/disparity.png every 5 s
 docker compose run --rm --service-ports gcs python main.py --headless --algo elas
+
+# tuning burst: saves 20 still pairs to data/tune/<time>/, then run `tune view` on the host
+docker compose run --rm --service-ports gcs python -m modules.depth.tune capture --headless
 ```
 
 Notes:
