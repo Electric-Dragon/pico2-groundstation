@@ -11,6 +11,7 @@ parameter-tuning sliders that take effect immediately without relaunching.
 
 import threading
 import time
+import traceback
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -73,8 +74,11 @@ class LiveParams:
 
 
 def _bgr_to_o3d_image(bgr: np.ndarray) -> o3d.geometry.Image:
-    return o3d.geometry.Image(np.ascontiguousarray(bgr[..., ::-1]))
+    return o3d.geometry.Image(np.ascontiguousarray(bgr[..., ::-1], dtype=np.uint8))
 
+
+def _blank_o3d_image(h: int = 240, w: int = 320) -> o3d.geometry.Image:
+    return o3d.geometry.Image(np.full((h, w, 3), 24, dtype=np.uint8))
 
 def _colorize_depth(depth: np.ndarray, max_range: float) -> np.ndarray:
     valid = np.isfinite(depth) & (depth > 0)
@@ -142,9 +146,10 @@ class GroundstationApp:
         self.scene_widget = gui.SceneWidget()
         self.scene_widget.scene = rendering.Open3DScene(self.window.renderer)
         self.scene_widget.scene.set_background([0.08, 0.08, 0.09, 1.0])
-        self.top_widget = gui.ImageWidget()
-        self.cam_widget = gui.ImageWidget()
-        self.depth_widget = gui.ImageWidget()
+        self.top_widget = gui.ImageWidget(_blank_o3d_image(480, 480))
+        self.cam_widget = gui.ImageWidget(_blank_o3d_image())
+        self.depth_widget = gui.ImageWidget(_blank_o3d_image())
+
 
         self._mat_pts = rendering.MaterialRecord()
         self._mat_pts.shader = "defaultUnlit"
@@ -459,8 +464,23 @@ class GroundstationApp:
             )
             self.alert_lbl.text = f"Clearance: {clr}"
             self.alert_lbl.text_color = gui.Color(0.3, 0.9, 0.4)
+        self.window.post_redraw()
 
     def _worker_loop(self):
+        try:
+            self._worker_loop_impl()
+        except Exception as exc:
+            traceback.print_exc()
+            msg = f"Error: {exc}"
+            gui.Application.instance.post_to_main_thread(
+                self.window,
+                lambda: (
+                    setattr(self.status_lbl, "text", msg),
+                    self.window.post_redraw(),
+                ),
+            )
+
+    def _worker_loop_impl(self):
         if self.mode == "scene":
             scene = get_scene(self.scene_name)
             self._last_frame = scene.render(seed=self.seed)
@@ -570,5 +590,5 @@ class GroundstationApp:
 def run_ui(**kwargs) -> None:
     app = gui.Application.instance
     app.initialize()
-    GroundstationApp(**kwargs)
+    _ui = GroundstationApp(**kwargs)
     app.run()
