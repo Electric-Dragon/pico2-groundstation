@@ -6,8 +6,8 @@ Serves a zero-dependency, 100%-offline local web app (http://127.0.0.1:8080) sho
   - Raw Left | Right stereo camera footage
   - Rectified Left + 2D polytope outlines & distances
   - Colour-coded depth / disparity map
-Right sidebar exposes every depth, preprocessing, floor, clustering, polytope, margin, tracker,
-and safety parameter live without relaunching. Errors are caught per-frame and auto-recover.
+Right sidebar exposes EVERY depth, preprocessing, floor, clustering, polytope, margin, tracker,
+and safety parameter live without relaunching.
 """
 
 import json
@@ -79,25 +79,23 @@ class LiveParams:
     tracker_hold: int = config.OBSTACLE_HOLD
 
     def to_pipeline_config(self) -> PipelineConfig:
-        max_r = max(0.2, float(self.max_range))
-        min_r = max(0.05, min(float(self.min_range), max_r - 0.1))
-        algo = self.algo if self.algo in ALL_ALGORITHMS else ALL_ALGORITHMS[0]
-        cm = self.cluster_method if self.cluster_method in ("euclidean", "dbscan") else "euclidean"
+        max_r = max(0.2, self.max_range)
+        min_r = max(0.05, min(self.min_range, max_r - 0.1))
         return PipelineConfig(
             min_range=min_r,
             max_range=max_r,
-            voxel_size=max(0.0, float(self.voxel_size)),
+            voxel_size=max(0.0, self.voxel_size),
             outlier_k=max(1, int(self.outlier_k)),
-            outlier_std_ratio=max(0.1, float(self.outlier_std_ratio)),
-            outlier_range_normalized=bool(self.range_normalized),
-            remove_floor=bool(self.remove_floor),
-            floor_threshold=max(0.001, float(self.floor_threshold)),
-            floor_threshold_per_z2=max(0.0, float(self.floor_threshold_per_z2)),
-            floor_max_tilt_deg=float(np.clip(self.floor_max_tilt_deg, 1.0, 89.0)),
-            cluster_method=cm,
-            eps=max(0.005, float(self.eps)),
+            outlier_std_ratio=max(0.1, self.outlier_std_ratio),
+            outlier_range_normalized=self.range_normalized,
+            remove_floor=self.remove_floor,
+            floor_threshold=max(0.001, self.floor_threshold),
+            floor_threshold_per_z2=max(0.0, self.floor_threshold_per_z2),
+            floor_max_tilt_deg=float(self.floor_max_tilt_deg),
+            cluster_method=self.cluster_method,
+            eps=max(0.005, self.eps),
             min_points=max(1, int(self.min_points)),
-            algorithms=(algo,),
+            algorithms=(self.algo,),
             margin=0.0,
         )
 
@@ -122,7 +120,7 @@ def _placeholder_bgr(text: str, w: int = 320, h: int = 240) -> np.ndarray:
 
 
 class CockpitEngine:
-    """Background stereo + polytope3d worker with per-frame error recovery."""
+    """Background stereo + polytope3d worker holding the latest images and 3D geometry."""
 
     def __init__(
         self,
@@ -193,13 +191,12 @@ class CockpitEngine:
         self._stop.set()
         self._dirty.set()
 
-    def _report_error(self, exc: Exception, where: str = "") -> None:
+    def _set_error(self, exc: Exception):
         traceback.print_exc()
-        prefix = f"{where}: " if where else ""
         with self._lock:
             self._seq += 1
             self.state_payload["seq"] = self._seq
-            self.state_payload["status"] = f"Error ({prefix}{exc}) — waiting to recover..."
+            self.state_payload["status"] = f"Error (auto-retrying): {exc}"
 
     def get_config_meta(self) -> dict:
         with self._lock:
@@ -219,38 +216,16 @@ class CockpitEngine:
                 if not hasattr(self.params, k):
                     continue
                 cur = getattr(self.params, k)
-                try:
-                    if isinstance(cur, bool):
-                        setattr(self.params, k, bool(v))
-                    elif isinstance(cur, int):
-                        setattr(self.params, k, int(round(float(v))))
-                    elif isinstance(cur, float):
-                        setattr(self.params, k, float(v))
-                    else:
-                        setattr(self.params, k, str(v))
-                except (TypeError, ValueError):
-                    continue
-            # Safeguard clamps so no slider combination can ever crash the pipeline
-            self.params.stride = max(1, int(self.params.stride))
-            self.params.num_disparities = max(
-                16, min(128, int(round(self.params.num_disparities / 16)) * 16)
-            )
-            self.params.max_range = max(0.3, float(self.params.max_range))
-            self.params.min_range = max(
-                0.05, min(float(self.params.min_range), self.params.max_range - 0.1)
-            )
-            self.params.voxel_size = max(0.0, float(self.params.voxel_size))
-            self.params.eps = max(0.005, float(self.params.eps))
-            self.params.min_points = max(1, int(self.params.min_points))
-            self.params.outlier_k = max(1, int(self.params.outlier_k))
-            self.params.outlier_std_ratio = max(0.1, float(self.params.outlier_std_ratio))
-            self.params.edge_px = max(0.0, float(self.params.edge_px))
-            self.params.margin = max(0.0, float(self.params.margin))
-            self.params.disp_err = max(0.0, float(self.params.disp_err))
-            self.params.max_margin = max(self.params.margin, float(self.params.max_margin))
-            self.params.too_close = max(0.0, float(self.params.too_close))
-            self.params.body_radius = max(0.0, float(self.params.body_radius))
-            self.params.tracker_hold = max(0, int(self.params.tracker_hold))
+                if isinstance(cur, bool):
+                    setattr(self.params, k, bool(v))
+                elif isinstance(cur, int):
+                    setattr(self.params, k, int(round(float(v))))
+                elif isinstance(cur, float):
+                    setattr(self.params, k, float(v))
+                else:
+                    setattr(self.params, k, str(v))
+            if self.params.max_margin < self.params.margin:
+                self.params.max_margin = self.params.margin
             out = asdict(self.params)
         self._dirty.set()
         return out
@@ -277,12 +252,20 @@ class CockpitEngine:
                 p = replace(self.params)
                 print("\n--- Tuned PipelineConfig ---")
                 print(p.to_pipeline_config())
-                print(
-                    f"depth_algo={p.depth_algo!r}, num_disparities={p.num_disparities}, wls={p.wls}\n"
-                    f"edge_px={p.edge_px:.1f}, stride={p.stride}, margin={p.margin:.3f}, "
-                    f"disp_err={p.disp_err:.2f}, max_margin={p.max_margin:.2f}, "
-                    f"too_close={p.too_close:.2f}, body_radius={p.body_radius:.2f}\n"
-                )
+                print("\n--- Paste into .env ---")
+                print(f"GCS_DEPTH_ALGO={p.depth_algo}")
+                print(f"GCS_NUM_DISPARITIES={p.num_disparities}")
+                print(f"GCS_WLS={'true' if p.wls else 'false'}")
+                print(f"GCS_OBSTACLE_ALGO={p.algo}")
+                print(f"GCS_OBSTACLE_MAX_RANGE={p.max_range:.2f}")
+                print(f"GCS_OBSTACLE_FLOOR={'true' if p.remove_floor else 'false'}")
+                print(f"GCS_OBSTACLE_EDGE_PX={p.edge_px:.1f}")
+                print(f"GCS_OBSTACLE_STRIDE={p.stride}")
+                print(f"GCS_OBSTACLE_MARGIN={p.margin:.3f}")
+                print(f"GCS_OBSTACLE_DISP_ERR={p.disp_err:.2f}")
+                print(f"GCS_OBSTACLE_MAX_MARGIN={p.max_margin:.2f}")
+                print(f"GCS_OBSTACLE_TOO_CLOSE={p.too_close:.2f}")
+                print(f"GCS_OBSTACLE_BODY_RADIUS={p.body_radius:.2f}\n")
             self.state_payload["paused"] = self._paused
             self.state_payload["recording"] = self._recording
             return {"paused": self._paused, "recording": self._recording}
@@ -303,8 +286,7 @@ class CockpitEngine:
                     p.tracker_confirm, p.tracker_hold, config.OBSTACLE_GATE, p.disp_err
                 )
                 self._tracker = t if t.active else None
-            except ValueError as exc:
-                self._report_error(exc, "tracker")
+            except ValueError:
                 self._tracker = None
         return self._tracker
 
@@ -407,18 +389,22 @@ class CockpitEngine:
         self, frame: DepthFrame, result: PipelineResult, report: SafetyReport | None, p: LiveParams
     ) -> dict:
         pts_out = []
-        bg = depth_to_points(frame, max(0.1, p.min_range), p.max_range)
+        bg = depth_to_points(frame, max(0.05, min(p.min_range, p.max_range - 0.1)), p.max_range)
         if len(bg):
             step = max(1, len(bg) // 2500)
             for x, y, z in bg[::step]:
-                pts_out.append([round(float(x), 3), round(float(y), 3), round(float(z), 3), 120, 120, 125])
+                pts_out.append(
+                    [round(float(x), 3), round(float(y), 3), round(float(z), 3), 165, 170, 180]
+                )
 
         for o in result.obstacles:
             step = max(1, len(o.points) // 600)
             sub = o.points[::step]
             cols = obstacles.distance_colors(sub[:, 2], p.max_range)
             for (x, y, z), (b, g, r) in zip(sub, cols):
-                pts_out.append([round(float(x), 3), round(float(y), 3), round(float(z), 3), int(r), int(g), int(b)])
+                pts_out.append(
+                    [round(float(x), 3), round(float(y), 3), round(float(z), 3), int(r), int(g), int(b)]
+                )
 
         hit_ids = {(h.obstacle_id, h.part_id) for h in report.hits} if report else set()
         lines_out = []
@@ -434,7 +420,10 @@ class CockpitEngine:
                 else:
                     b, g, r = obstacles.distance_color(obstacles.part_distance(poly, o), p.max_range)
                     rgb = [int(r), int(g), int(b)]
-                vlist = [[round(float(v[0]), 3), round(float(v[1]), 3), round(float(v[2]), 3)] for v in verts]
+                vlist = [
+                    [round(float(v[0]), 3), round(float(v[1]), 3), round(float(v[2]), 3)]
+                    for v in verts
+                ]
                 elist = [[int(e[0]), int(e[1])] for e in edges]
                 lines_out.append({"v": vlist, "e": elist, "c": rgb, "hit": is_hit})
 
@@ -444,25 +433,13 @@ class CockpitEngine:
         return {"pts": pts_out, "lines": lines_out, "hits": hits_out}
 
     def _loop(self):
-        # Outer restart loop: even a setup/socket error auto-recovers instead of freezing forever
+        """Auto-recovering outer loop: worker never dies on transient errors."""
         while not self._stop.is_set():
             try:
                 self._loop_impl()
-                return
             except Exception as exc:
-                self._report_error(exc, "worker")
-                self._stop.wait(timeout=0.5)
-
-    def _ensure_matcher(self, matcher, p: LiveParams):
-        mkey = (p.depth_algo, p.num_disparities, p.wls, p.wls_lambda, p.wls_sigma, p.wls_fill)
-        if matcher is None or mkey != self._matcher_key:
-            try:
-                matcher = self._make_matcher(p)
-                self._matcher_key = mkey
-            except Exception as exc:
-                self._report_error(exc, "matcher")
-                self._matcher_key = mkey  # avoid spinning on the same broken setting until changed
-        return matcher
+                self._set_error(exc)
+                time.sleep(0.5)
 
     def _loop_impl(self):
         if self.mode == "scene":
@@ -476,7 +453,7 @@ class CockpitEngine:
                     try:
                         self._process(self._last_frame, p)
                     except Exception as exc:
-                        self._report_error(exc, "scene")
+                        self._set_error(exc)
         elif self.mode == "recording":
             files = list_sequence(self.recording_dir)
             if not files:
@@ -491,7 +468,7 @@ class CockpitEngine:
                     try:
                         self._process(self._offline_frames[idx], p)
                     except Exception as exc:
-                        self._report_error(exc, "recording")
+                        self._set_error(exc)
                 elif not paused and self._n_frames > 1:
                     time.sleep(0.15)
                     with self._lock:
@@ -511,67 +488,104 @@ class CockpitEngine:
                     self._dirty.clear()
                     with self._lock:
                         p = replace(self.params)
-                    matcher = self._ensure_matcher(matcher, p)
-                    if matcher is None:
-                        continue
                     try:
+                        mkey = (
+                            p.depth_algo,
+                            p.num_disparities,
+                            p.wls,
+                            p.wls_lambda,
+                            p.wls_sigma,
+                            p.wls_fill,
+                        )
+                        if matcher is None or mkey != self._matcher_key:
+                            matcher = self._make_matcher(p)
+                            self._matcher_key = mkey
                         disp = matcher.compute(left, right)
-                        frame = obstacles.to_depth_frame(disp, rect, edge_px=p.edge_px, stride=p.stride)
+                        frame = obstacles.to_depth_frame(
+                            disp, rect, edge_px=p.edge_px, stride=p.stride
+                        )
                         self._process(frame, p, left, right, disp, rect, matcher.num_disparities)
                     except Exception as exc:
-                        self._report_error(exc, "images")
+                        self._set_error(exc)
         else:  # live UDP stream
             rectifier = Rectifier.from_file(self.calib_path, config.ALPHA)
             matcher = None
             with Receiver(self.port, config.HOST, config.SOURCE) as rx:
                 while not self._stop.is_set():
-                    with self._lock:
-                        paused = self._paused
-                        rec_on, rec_dir = self._recording, self._record_dir
-                        p = replace(self.params)
-                    matcher = self._ensure_matcher(matcher, p)
-                    if matcher is None:
-                        time.sleep(0.1)
-                        continue
-                    if paused:
-                        if self._dirty.is_set() and self._last_disp is not None and self._last_rect is not None:
-                            self._dirty.clear()
-                            try:
+                    try:
+                        with self._lock:
+                            paused = self._paused
+                            rec_on, rec_dir = self._recording, self._record_dir
+                            p = replace(self.params)
+                        mkey = (
+                            p.depth_algo,
+                            p.num_disparities,
+                            p.wls,
+                            p.wls_lambda,
+                            p.wls_sigma,
+                            p.wls_fill,
+                        )
+                        if matcher is None or mkey != self._matcher_key:
+                            matcher = self._make_matcher(p)
+                            self._matcher_key = mkey
+                        if paused:
+                            if (
+                                self._dirty.is_set()
+                                and self._last_disp is not None
+                                and self._last_rect is not None
+                            ):
+                                self._dirty.clear()
                                 frame = obstacles.to_depth_frame(
-                                    self._last_disp, self._last_rect, edge_px=p.edge_px, stride=p.stride
+                                    self._last_disp,
+                                    self._last_rect,
+                                    edge_px=p.edge_px,
+                                    stride=p.stride,
                                 )
                                 self._process(
-                                    frame, p, self._last_left, self._last_right,
-                                    self._last_disp, self._last_rect, matcher.num_disparities,
+                                    frame,
+                                    p,
+                                    self._last_left,
+                                    self._last_right,
+                                    self._last_disp,
+                                    self._last_rect,
+                                    matcher.num_disparities,
                                 )
-                            except Exception as exc:
-                                self._report_error(exc, "paused")
-                        else:
-                            time.sleep(0.05)
-                        continue
-                    pair = rx.get(timeout=0.05)
-                    if pair is None:
-                        continue
-                    try:
+                            else:
+                                time.sleep(0.05)
+                            continue
+                        pair = rx.get(timeout=0.05)
+                        if pair is None:
+                            continue
                         r = rectifier.at(pair.left.image.shape[::-1])
                         left, right = r.rectify(pair.left.image, pair.right.image)
                         missing = r.rectify_missing(pair.left.missing, pair.right.missing)
                         disp = matcher.compute(left, right, missing)
-                        self._last_left, self._last_right, self._last_disp, self._last_rect = left, right, disp, r
+                        self._last_left, self._last_right, self._last_disp, self._last_rect = (
+                            left,
+                            right,
+                            disp,
+                            r,
+                        )
                         if rec_on and rec_dir is not None:
                             rec_frame = obstacles.to_depth_frame(
                                 disp, r, pair.frame_id, pair.left.t_capture_us, edge_px=0.0, stride=1
                             )
                             save_frame(rec_dir / f"{pair.frame_id:06d}.npz", rec_frame)
                         frame = obstacles.to_depth_frame(
-                            disp, r, pair.frame_id, pair.left.t_capture_us, edge_px=p.edge_px, stride=p.stride
+                            disp,
+                            r,
+                            pair.frame_id,
+                            pair.left.t_capture_us,
+                            edge_px=p.edge_px,
+                            stride=p.stride,
                         )
                         self._dirty.clear()
                         self._process(
                             frame, p, left, right, disp, r, matcher.num_disparities, use_tracker=True
                         )
                     except Exception as exc:
-                        self._report_error(exc, "frame")
+                        self._set_error(exc)
+                        time.sleep(0.1)
 
 
 _HTML = r"""<!doctype html>
@@ -610,7 +624,7 @@ _HTML = r"""<!doctype html>
 <body>
 <div id="main">
   <div class="card">
-    <div class="card-hdr"><span>Interactive 3D (drag orbit &middot; scroll zoom &middot; shift-drag pan &middot; dblclick reset)</span><span id="pts-info"></span></div>
+    <div class="card-hdr"><span>Interactive 3D (drag orbit · scroll zoom · shift-drag pan · dblclick reset)</span><span id="pts-info">0 pts</span></div>
     <div class="card-body"><canvas id="c3d"></canvas></div>
   </div>
   <div class="card">
@@ -665,48 +679,118 @@ _HTML = r"""<!doctype html>
     <div class="ctrl"><label><span>Max range (m)</span><span id="v-max_range"></span></label><input type="range" id="p-max_range" min="0.5" max="10.0" step="0.1"></div>
     <div class="ctrl"><label><span>Voxel size (m)</span><span id="v-voxel_size"></span></label><input type="range" id="p-voxel_size" min="0.0" max="0.10" step="0.005"></div>
     <div class="ctrl"><label><span>Cluster eps (m)</span><span id="v-eps"></span></label><input type="range" id="p-eps" min="0.02" max="0.30" step="0.005"></div>
-    <div class="ctrl"><label><span>Min cluster points</span><span id="v-min_points"></span></label><input type="range" id="p-min_points" min="3" max="60" step="1"></div>
-    <div class="ctrl"><label><span>Outlier k</span><span id="v-outlier_k"></span></label><input type="range" id="p-outlier_k" min="4" max="40" step="2"></div>
+    <div class="ctrl"><label><span>Min cluster points</span><span id="v-min_points"></span></label><input type="range" id="p-min_points" min="4" max="60" step="1"></div>
+    <div class="ctrl"><label><span>Outlier k</span><span id="v-outlier_k"></span></label><input type="range" id="p-outlier_k" min="4" max="40" step="1"></div>
     <div class="ctrl"><label><span>Outlier std ratio</span><span id="v-outlier_std_ratio"></span></label><input type="range" id="p-outlier_std_ratio" min="0.5" max="4.0" step="0.1"></div>
     <label class="chk"><input type="checkbox" id="p-range_normalized"> Range-normalized outliers</label>
+    <label class="chk"><input type="checkbox" id="p-remove_floor"> Remove floor (RANSAC)</label>
+    <div class="ctrl"><label><span>Floor threshold (m)</span><span id="v-floor_threshold"></span></label><input type="range" id="p-floor_threshold" min="0.005" max="0.10" step="0.005"></div>
+    <div class="ctrl"><label><span>Floor tol / Z&sup2;</span><span id="v-floor_threshold_per_z2"></span></label><input type="range" id="p-floor_threshold_per_z2" min="0.0" max="0.03" step="0.001"></div>
+    <div class="ctrl"><label><span>Floor max tilt (&deg;)</span><span id="v-floor_max_tilt_deg"></span></label><input type="range" id="p-floor_max_tilt_deg" min="5" max="60" step="1"></div>
   </details>
 
   <details>
-    <summary>Floor Removal</summary>
-    <label class="chk"><input type="checkbox" id="p-remove_floor"> Remove floor (RANSAC)</label>
-    <div class="ctrl"><label><span>Floor threshold (m)</span><span id="v-floor_threshold"></span></label><input type="range" id="p-floor_threshold" min="0.005" max="0.10" step="0.005"></div>
-    <div class="ctrl"><label><span>Floor thresh / Z&sup2;</span><span id="v-floor_threshold_per_z2"></span></label><input type="range" id="p-floor_threshold_per_z2" min="0.0" max="0.05" step="0.002"></div>
-    <div class="ctrl"><label><span>Max tilt (deg)</span><span id="v-floor_max_tilt_deg"></span></label><input type="range" id="p-floor_max_tilt_deg" min="5" max="60" step="5"></div>
-  </details>
-
-  <details open>
-    <summary>Stereo, Margin &amp; Safety</summary>
+    <summary>Stereo Filter, Safety &amp; Tracker</summary>
     <div class="ctrl"><label><span>Flying-px edge (px)</span><span id="v-edge_px"></span></label><input type="range" id="p-edge_px" min="0.0" max="8.0" step="0.5"></div>
     <div class="ctrl"><label><span>Pixel stride</span><span id="v-stride"></span></label><input type="range" id="p-stride" min="1" max="4" step="1"></div>
     <div class="ctrl"><label><span>Base margin (m)</span><span id="v-margin"></span></label><input type="range" id="p-margin" min="0.0" max="0.30" step="0.01"></div>
-    <div class="ctrl"><label><span>Disp error (px)</span><span id="v-disp_err"></span></label><input type="range" id="p-disp_err" min="0.0" max="2.0" step="0.1"></div>
+    <div class="ctrl"><label><span>Disparity err (px)</span><span id="v-disp_err"></span></label><input type="range" id="p-disp_err" min="0.0" max="2.0" step="0.05"></div>
     <div class="ctrl"><label><span>Max margin (m)</span><span id="v-max_margin"></span></label><input type="range" id="p-max_margin" min="0.05" max="1.0" step="0.05"></div>
     <div class="ctrl"><label><span>Too-close alarm (m)</span><span id="v-too_close"></span></label><input type="range" id="p-too_close" min="0.0" max="5.0" step="0.1"></div>
     <div class="ctrl"><label><span>Body radius (m)</span><span id="v-body_radius"></span></label><input type="range" id="p-body_radius" min="0.0" max="1.0" step="0.05"></div>
-    <div class="ctrl"><label>Tracker confirm (N/M)</label><input type="text" id="p-tracker_confirm" value="1/1"></div>
-    <div class="ctrl"><label><span>Tracker hold (frames)</span><span id="v-tracker_hold"></span></label><input type="range" id="p-tracker_hold" min="0" max="10" step="1"></div>
+    <div class="ctrl"><label>Tracker confirm (N/M)</label><input type="text" id="p-tracker_confirm"></div>
+    <div class="ctrl"><label><span>Tracker hold frames</span><span id="v-tracker_hold"></span></label><input type="range" id="p-tracker_hold" min="0" max="15" step="1"></div>
   </details>
 </div>
 
 <script>
-const canvas = document.getElementById('c3d');
-const ctx = canvas.getContext('2d');
-let scene3d = {pts: [], lines: [], hits: []};
+const canvas = document.getElementById("c3d");
+const ctx = canvas.getContext("2d");
+let scene3d = { pts: [], lines: [], hits: [] };
 let lastSeq = -1;
+const cam = { yaw: -0.35, pitch: -0.25, dist: 4.2, tx: 0, ty: 0.2, tz: 2.2 };
 
-// Simple 3D orbit camera in OpenCV camera coordinates (X right, Y down, Z forward)
-let cam = {yaw: 0.0, pitch: 0.35, dist: 4.5, tx: 0.0, ty: 0.0, tz: 2.2};
-function resetCam() { cam = {yaw: 0.0, pitch: 0.35, dist: 4.5, tx: 0.0, ty: 0.0, tz: 2.2}; draw3d(); }
+function resetCam() {
+  cam.yaw = -0.35; cam.pitch = -0.25; cam.dist = 4.2;
+  cam.tx = 0; cam.ty = 0.2; cam.tz = 2.2;
+  render3D();
+}
+
+function project(x, y, z, w, h, f) {
+  const rx = x - cam.tx, ry = y - cam.ty, rz = z - cam.tz;
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  const x1 = cy * rx + sy * rz;
+  const z1 = -sy * rx + cy * rz;
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const y2 = cp * ry - sp * z1;
+  const z2 = sp * ry + cp * z1;
+  const zc = z2 + cam.dist;
+  if (zc <= 0.08) return null;
+  return [w * 0.5 + (x1 * f) / zc, h * 0.5 + (y2 * f) / zc, zc];
+}
+
+function drawSeg(a, b, color, width, w, h, f) {
+  const p = project(a[0], a[1], a[2], w, h, f);
+  const q = project(b[0], b[1], b[2], w, h, f);
+  if (!p || !q) return;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(p[0], p[1]);
+  ctx.lineTo(q[0], q[1]);
+  ctx.stroke();
+}
+
+function render3D() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width * dpr));
+  const h = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const f = Math.min(w, h) * 0.95;
+
+  ctx.fillStyle = "#0e1014";
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle ground reference grid at y = 1.0 m (camera frame Y down)
+  for (let gx = -3; gx <= 3; gx++) drawSeg([gx, 1.0, 0], [gx, 1.0, 6], "#1d222c", dpr, w, h, f);
+  for (let gz = 0; gz <= 6; gz++) drawSeg([-3, 1.0, gz], [3, 1.0, gz], "#1d222c", dpr, w, h, f);
+
+  // Camera origin axes (X=red, Y=green, Z=blue)
+  drawSeg([0,0,0], [0.35,0,0], "#ef4444", 2 * dpr, w, h, f);
+  drawSeg([0,0,0], [0,0.35,0], "#22c55e", 2 * dpr, w, h, f);
+  drawSeg([0,0,0], [0,0,0.35], "#3b82f6", 2 * dpr, w, h, f);
+
+  const pts = scene3d.pts || [];
+  const lines = scene3d.lines || [];
+  document.getElementById("pts-info").textContent = `${pts.length} pts · ${lines.length} polys`;
+
+  const bgSz = Math.max(2, 2.2 * dpr);
+  const obsSz = Math.max(3, 3.2 * dpr);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const q = project(p[0], p[1], p[2], w, h, f);
+    if (!q) continue;
+    const isBg = (p[3] === 165 && p[4] === 170 && p[5] === 180);
+    const sz = isBg ? bgSz : obsSz;
+    ctx.fillStyle = `rgb(${p[3]},${p[4]},${p[5]})`;
+    ctx.fillRect(q[0] - sz * 0.5, q[1] - sz * 0.5, sz, sz);
+  }
+
+  for (const poly of lines) {
+    const col = `rgb(${poly.c[0]},${poly.c[1]},${poly.c[2]})`;
+    const lw = (poly.hit ? 2.6 : 1.5) * dpr;
+    for (const [i0, i1] of poly.e) drawSeg(poly.v[i0], poly.v[i1], col, lw, w, h, f);
+  }
+  for (const hit of (scene3d.hits || [])) {
+    drawSeg([0, 0, 0], hit, "#ffffff", 2 * dpr, w, h, f);
+  }
+}
 
 let drag = null;
-canvas.addEventListener('mousedown', e => { drag = {x: e.clientX, y: e.clientY, shift: e.shiftKey}; });
-window.addEventListener('mouseup', () => { drag = null; });
-window.addEventListener('mousemove', e => {
+canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, shift: e.shiftKey || e.button === 2 }; });
+window.addEventListener("mouseup", () => { drag = null; });
+window.addEventListener("mousemove", e => {
   if (!drag) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   drag.x = e.clientX; drag.y = e.clientY;
@@ -715,195 +799,98 @@ window.addEventListener('mousemove', e => {
     cam.tx -= dx * s * Math.cos(cam.yaw);
     cam.tz += dx * s * Math.sin(cam.yaw);
     cam.ty -= dy * s;
+  } else {
+    cam.yaw -= dx * 0.007;
+    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.007));
   }
-  else {
-    cam.yaw -= dx * 0.007;    // drag right -> front of scene rotates right
-    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.007));  // drag down -> tilts down
-  }
-  draw3d();
+  render3D();
 });
-canvas.addEventListener('wheel', e => {
+canvas.addEventListener("wheel", e => {
   e.preventDefault();
-  cam.dist = Math.max(0.4, Math.min(25.0, cam.dist * (1 + e.deltaY * 0.0012)));
-  draw3d();
-}, {passive: false});
-canvas.addEventListener('dblclick', resetCam);
+  cam.dist = Math.max(0.4, Math.min(20.0, cam.dist * (1 + e.deltaY * 0.0012)));
+  render3D();
+}, { passive: false });
+canvas.addEventListener("dblclick", resetCam);
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+window.addEventListener("resize", render3D);
 
-function project(x, y, z, w, h) {
-  let px = x - cam.tx, py = y - cam.ty, pz = z - cam.tz;
-  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
-  let rx = px * cy + pz * sy;
-  let rz = -px * sy + pz * cy;
-  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-  let ry = py * cp - rz * sp;
-  rz = py * sp + rz * cp + cam.dist;
-  if (rz <= 0.05) return null;
-  const f = Math.min(w, h) * 0.9;
-  return [w * 0.5 + (rx / rz) * f, h * 0.5 + (ry / rz) * f, rz];
-}
-
-function draw3d() {
-  const rect = canvas.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(1, Math.round(rect.width * dpr));
-  const h = Math.max(1, Math.round(rect.height * dpr));
-  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-  ctx.fillStyle = '#0e1014';
-  ctx.fillRect(0, 0, w, h);
-
-  // Origin axes (0.4 m): X red, Y green, Z blue
-  const o = project(0, 0, 0, w, h);
-  if (o) {
-    const axes = [[[0.4,0,0],'#ef4444'], [[0,0.4,0],'#22c55e'], [[0,0,0.4],'#3b82f6']];
-    ctx.lineWidth = 2 * dpr;
-    for (const [end, col] of axes) {
-      const p = project(end[0], end[1], end[2], w, h);
-      if (!p) continue;
-      ctx.strokeStyle = col;
-      ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(p[0], p[1]); ctx.stroke();
-    }
-  }
-
-  // Point cloud
-  const sz = Math.max(1.5, 2.0 * dpr);
-  for (const pt of scene3d.pts) {
-    const p = project(pt[0], pt[1], pt[2], w, h);
-    if (!p) continue;
-    ctx.fillStyle = `rgb(${pt[3]},${pt[4]},${pt[5]})`;
-    ctx.fillRect(p[0], p[1], sz, sz);
-  }
-
-  // Polytope wireframes
-  for (const poly of scene3d.lines) {
-    const proj = poly.v.map(v => project(v[0], v[1], v[2], w, h));
-    ctx.strokeStyle = `rgb(${poly.c[0]},${poly.c[1]},${poly.c[2]})`;
-    ctx.lineWidth = (poly.hit ? 2.4 : 1.3) * dpr;
-    ctx.beginPath();
-    for (const [a, b] of poly.e) {
-      const pa = proj[a], pb = proj[b];
-      if (!pa || !pb) continue;
-      ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]);
-    }
-    ctx.stroke();
-  }
-
-  // White lines from camera origin to too-close closest points
-  if (o && scene3d.hits.length) {
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2 * dpr;
-    ctx.beginPath();
-    for (const hp of scene3d.hits) {
-      const p = project(hp[0], hp[1], hp[2], w, h);
-      if (!p) continue;
-      ctx.moveTo(o[0], o[1]); ctx.lineTo(p[0], p[1]);
-    }
-    ctx.stroke();
-  }
-}
-
-async function sendParam(key, val) {
-  try {
-    await fetch('/api/params', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({[key]: val}),
-    });
-  } catch (e) { console.error(e); }
+let paramTimer = null;
+let pendingUpdates = {};
+function queueParam(k, v) {
+  pendingUpdates[k] = v;
+  clearTimeout(paramTimer);
+  paramTimer = setTimeout(async () => {
+    const body = pendingUpdates;
+    pendingUpdates = {};
+    await fetch("/api/params", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  }, 40);
 }
 
 async function sendAction(name) {
-  try {
-    const r = await fetch('/api/action', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action: name}),
-    });
-    const d = await r.json();
-    updateButtons(d);
-  } catch (e) { console.error(e); }
-}
-
-function updateButtons(d) {
-  const bp = document.getElementById('btn-pause');
-  bp.textContent = d.paused ? 'Resume' : 'Pause';
-  bp.classList.toggle('active', !!d.paused);
-  const br = document.getElementById('btn-record');
-  br.textContent = d.recording ? 'Stop Rec' : 'Record';
-  br.classList.toggle('active', !!d.recording);
+  const r = await fetch("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: name }) });
+  const d = await r.json();
+  document.getElementById("btn-pause").textContent = d.paused ? "Resume" : "Pause";
+  const br = document.getElementById("btn-record");
+  br.textContent = d.recording ? "Stop Rec" : "Record";
+  br.classList.toggle("active", d.recording);
 }
 
 async function init() {
-  const res = await fetch('/api/meta');
-  const meta = await res.json();
-  if (meta.mode === 'recording') document.getElementById('row-step').style.display = 'flex';
-  const fillSel = (id, items, cur) => {
-    const el = document.getElementById(id);
-    el.innerHTML = '';
-    for (const it of items) {
-      const o = document.createElement('option');
-      o.value = it; o.textContent = it;
-      if (it === cur) o.selected = true;
-      el.appendChild(o);
-    }
+  const meta = await (await fetch("/api/meta")).json();
+  if (meta.mode === "recording") document.getElementById("row-step").style.display = "flex";
+  const fillSel = (id, items) => {
+    const sel = document.getElementById(id);
+    sel.innerHTML = items.map(x => `<option value="${x}">${x}</option>`).join("");
   };
-  fillSel('p-algo', meta.algos, meta.params.algo);
-  fillSel('p-depth_algo', meta.depth_algos, meta.params.depth_algo);
-  updateButtons(meta);
+  fillSel("p-algo", meta.algos);
+  fillSel("p-depth_algo", meta.depth_algos);
 
-  for (const [k, v] of Object.entries(meta.params)) {
-    const el = document.getElementById('p-' + k);
+  for (const [k, val] of Object.entries(meta.params)) {
+    const el = document.getElementById("p-" + k);
     if (!el) continue;
-    if (el.type === 'checkbox') {
-      el.checked = !!v;
-      el.addEventListener('change', () => sendParam(k, el.checked));
-    } else if (el.tagName === 'SELECT') {
-      el.value = v;
-      el.addEventListener('change', () => sendParam(k, el.value));
-    } else if (el.type === 'text') {
-      el.value = v;
-      el.addEventListener('change', () => sendParam(k, el.value));
+    const lbl = document.getElementById("v-" + k);
+    if (el.type === "checkbox") {
+      el.checked = Boolean(val);
+      el.addEventListener("change", () => queueParam(k, el.checked));
     } else {
-      el.value = v;
-      const lbl = document.getElementById('v-' + k);
-      if (lbl) lbl.textContent = v;
-      el.addEventListener('input', () => {
+      el.value = val;
+      if (lbl) lbl.textContent = val;
+      const ev = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(ev, () => {
         if (lbl) lbl.textContent = el.value;
-        sendParam(k, parseFloat(el.value));
+        queueParam(k, el.type === "range" ? Number(el.value) : el.value);
       });
     }
   }
+  render3D();
   poll();
 }
 
 async function poll() {
   try {
-    const r = await fetch('/api/state');
-    if (r.ok) {
-      const d = await r.json();
-      document.getElementById('status').textContent = d.status;
-      const al = document.getElementById('alert');
-      al.textContent = d.alert || 'Clearance: --';
-      al.classList.toggle('danger', !!d.too_close);
-      updateButtons(d);
-      if (d.seq !== lastSeq) {
-        lastSeq = d.seq;
-        scene3d = d.scene3d || {pts: [], lines: [], hits: []};
-        document.getElementById('pts-info').textContent = `${scene3d.pts.length} pts`;
-        draw3d();
-        document.getElementById('img-top').src = '/img/top?s=' + d.seq;
-        document.getElementById('img-cam').src = '/img/cam?s=' + d.seq;
-        document.getElementById('img-depth').src = '/img/depth?s=' + d.seq;
-        document.getElementById('img-raw').src = '/img/raw?s=' + d.seq;
-      }
+    const st = await (await fetch("/api/state")).json();
+    if (st.seq !== lastSeq) {
+      lastSeq = st.seq;
+      document.getElementById("status").textContent = st.status;
+      const al = document.getElementById("alert");
+      al.textContent = st.alert || "Clearance: --";
+      al.classList.toggle("danger", Boolean(st.too_close));
+      document.getElementById("btn-pause").textContent = st.paused ? "Resume" : "Pause";
+      const br = document.getElementById("btn-record");
+      br.textContent = st.recording ? "Stop Rec" : "Record";
+      br.classList.toggle("active", Boolean(st.recording));
+      const t = `?s=${st.seq}`;
+      document.getElementById("img-top").src = "/img/top" + t;
+      document.getElementById("img-cam").src = "/img/cam" + t;
+      document.getElementById("img-depth").src = "/img/depth" + t;
+      document.getElementById("img-raw").src = "/img/raw" + t;
+      scene3d = st.scene3d;
+      render3D();
     }
-  } catch (e) {
-    document.getElementById('status').textContent = 'Reconnecting to groundstation...';
-  } finally {
-    setTimeout(poll, 70);
-  }
+  } catch (e) {}
+  setTimeout(poll, 80);
 }
 
-window.addEventListener('resize', draw3d);
 init();
 </script>
 </body>
@@ -916,11 +903,11 @@ def run_ui(http_port: int = 8080, open_browser: bool = True, **kwargs) -> None:
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt, *_args):
-            return  # keep terminal clean
+            pass
 
-        def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK):
+        def _send(self, body: bytes, ctype: str, status=HTTPStatus.OK):
             self.send_response(status)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -929,46 +916,40 @@ def run_ui(http_port: int = 8080, open_browser: bool = True, **kwargs) -> None:
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/":
-                self._send_bytes(_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                self._send(_HTML.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/meta":
-                self._send_bytes(
-                    json.dumps(engine.get_config_meta()).encode("utf-8"), "application/json"
-                )
+                self._send(json.dumps(engine.get_config_meta()).encode(), "application/json")
             elif path == "/api/state":
                 with engine._lock:
-                    payload = json.dumps(engine.state_payload).encode("utf-8")
-                self._send_bytes(payload, "application/json")
+                    body = json.dumps(engine.state_payload).encode()
+                self._send(body, "application/json")
             elif path.startswith("/img/"):
                 key = path[5:]
                 with engine._lock:
                     jpg = engine.jpegs.get(key)
-                if jpg is None:
-                    self._send_bytes(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                if jpg is not None:
+                    self._send(jpg, "image/jpeg")
                 else:
-                    self._send_bytes(jpg, "image/jpeg")
+                    self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
             else:
-                self._send_bytes(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                body = json.loads(raw.decode("utf-8"))
-            except ValueError:
-                self._send_bytes(b'{"error":"bad json"}', "application/json", HTTPStatus.BAD_REQUEST)
-                return
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8"))
             if self.path == "/api/params":
-                out = engine.update_params(body)
-                self._send_bytes(json.dumps(out).encode("utf-8"), "application/json")
+                out = engine.update_params(payload)
+                self._send(json.dumps(out).encode(), "application/json")
             elif self.path == "/api/action":
-                out = engine.action(str(body.get("action", "")))
-                self._send_bytes(json.dumps(out).encode("utf-8"), "application/json")
+                out = engine.action(payload.get("action", ""))
+                self._send(json.dumps(out).encode(), "application/json")
             else:
-                self._send_bytes(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
 
     server = ThreadingHTTPServer(("127.0.0.1", http_port), Handler)
     url = f"http://127.0.0.1:{http_port}"
-    print(f"[ui] unified 3D cockpit running at {url}  (Ctrl+C to stop)")
+    print(f"[ui] Unified 3D Cockpit running at {url}  (Ctrl+C to stop)")
     if open_browser:
         webbrowser.open(url)
     try:
