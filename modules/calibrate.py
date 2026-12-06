@@ -39,6 +39,8 @@ criteria = (cv.TERM_CRITERIA_EPS + cv.TERM_CRITERIA_MAX_ITER, 30, 0.001)
 
 SUBPIX_WIN = (5, 5)  # the tutorial's (11, 11) is too wide for ~320 px images
 MIN_VIEWS = 10
+REJECT_FLOOR_PX = 0.3  # never drop a pair below this error, however low the median
+MAX_REJECT_ROUNDS = 5
 DEFAULT_IMAGES = config.DATA_DIR / "calib"
 DEFAULT_OUTPUT = DEFAULT_CALIB
 WINDOW = "calibration capture"
@@ -292,7 +294,8 @@ def _calibrate_mono(
     objp: np.ndarray,
     size: tuple[int, int],
     flags: int = 0,
-) -> tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray, float, dict[str, float]]:
+    """K, D, RMS error and each view's RMS reprojection error (by stem)."""
     if len(views) < MIN_VIEWS:
         sys.exit(f"{name}: board found in only {len(views)} images, need at least {MIN_VIEWS}")
     imgpoints = [c for _, c in views]
@@ -300,17 +303,124 @@ def _calibrate_mono(
         [objp] * len(views), imgpoints, size, None, None, flags=flags
     )
     errs = [
-        float(np.sqrt(np.mean(np.sum((cv.projectPoints(objp, rv, tv, K, D)[0] - c) ** 2, axis=2))))
-        for rv, tv, c in zip(rvecs, tvecs, imgpoints)
+        float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - c.reshape(-1, 2)) ** 2, axis=1))))
+        for proj, c in (
+            (cv.projectPoints(objp, rv, tv, K, D)[0], c)
+            for rv, tv, c in zip(rvecs, tvecs, imgpoints)
+        )
     ]
     log.info("%s: %d views, RMS reprojection error %.3f px", name, len(views), rms)
-    limit = 2 * float(np.median(errs))
-    bad = [f"{stem} ({e:.2f} px)" for (stem, _), e in zip(views, errs) if e > limit]
-    if bad:
-        log.info(
-            "%s: views well above the median error, consider deleting: %s", name, ", ".join(bad)
+    return K, D, rms, {stem: e for (stem, _), e in zip(views, errs)}
+
+
+def _solve_once(views, objp, size, mono_flags):
+    """Both mono calibrations, then stereo R, T with those intrinsics fixed. Returns the
+    calibration, each pair's worst error in any of the three fits (by stem), and the stereo
+    corner pairs."""
+    K_l, D_l, rms_l, err_l = _calibrate_mono(
+        "left", [(s, l) for s, l, _ in views if l is not None], objp, size, mono_flags
+    )
+    K_r, D_r, rms_r, err_r = _calibrate_mono(
+        "right", [(s, r) for s, _, r in views if r is not None], objp, size, mono_flags
+    )
+    stems, stereo = [], []
+    for s, l, r in views:
+        if l is not None and r is not None:
+            stems.append(s)
+            stereo.append((l, match_orientation(l, r)))
+    if len(stereo) < MIN_VIEWS:
+        sys.exit(
+            f"board found in both cameras in only {len(stereo)} pairs, need at least {MIN_VIEWS}"
         )
-    return K, D, rms
+    out = cv.stereoCalibrateExtended(
+        [objp] * len(stereo),
+        [l for l, _ in stereo],
+        [r for _, r in stereo],
+        K_l,
+        D_l,
+        K_r,
+        D_r,
+        size,
+        None,
+        None,
+        criteria=criteria,
+        flags=cv.CALIB_FIX_INTRINSIC,
+    )
+    rms_s, R, T, E, F, per_view = out[0], out[5], out[6], out[7], out[8], out[-1]
+    log.info(
+        "stereo: %d pairs, RMS reprojection error %.3f px, baseline %.1f mm",
+        len(stereo),
+        rms_s,
+        float(np.linalg.norm(T)),
+    )
+    err = {}
+    for errs in (err_l, err_r, dict(zip(stems, per_view.max(axis=1).tolist()))):
+        for s, e in errs.items():
+            err[s] = max(err.get(s, 0.0), float(e))
+    calib = {"K_l": K_l, "D_l": D_l, "K_r": K_r, "D_r": D_r, "R": R, "T": T, "E": E, "F": F}
+    calib["rms"] = np.array([rms_l, rms_r, rms_s])
+    return calib, err, stereo
+
+
+def _drop_outliers(views, objp, size, mono_flags, reject):
+    """Solve, drop the pairs whose error is above `reject` times the median (and above
+    REJECT_FLOOR_PX), and solve again until none are; reject <= 0 solves once. Blurred
+    views, a board that bent or moved between the two exposures, or a wrong corner order
+    show up as such outliers, and even a few of them skew R and T."""
+    dropped = {}
+    for _ in range(MAX_REJECT_ROUNDS):
+        calib, err, stereo = _solve_once(views, objp, size, mono_flags)
+        if reject <= 0:
+            break
+        limit = max(reject * float(np.median(list(err.values()))), REJECT_FLOOR_PX)
+        bad = {s: e for s, e in err.items() if e > limit}
+        kept = sum(l is not None and r is not None and s not in bad for s, l, r in views)
+        if not bad:
+            break
+        if kept < MIN_VIEWS:
+            log.warning(
+                "not dropping %d more pairs: fewer than %d would be left", len(bad), MIN_VIEWS
+            )
+            break
+        log.info(
+            "dropping %d pairs above %.2f px: %s",
+            len(bad),
+            limit,
+            ", ".join(f"{s} ({e:.2f})" for s, e in sorted(bad.items())),
+        )
+        dropped.update(bad)
+        views = [v for v in views if v[0] not in bad]
+    if dropped:
+        log.warning(
+            "%d of %d pairs were dropped as outliers (blurred, bent board, moved between "
+            "the two exposures?); look at them and delete or recapture: %s",
+            len(dropped),
+            len(views) + len(dropped),
+            " ".join(sorted(dropped)),
+        )
+    return calib, stereo, views
+
+
+def check_baseline(T: np.ndarray, max_tilt_deg: float) -> None:
+    """The right camera should sit beside the left one, along the image x axis. Rectification
+    rotates both images onto the baseline, so a tilted baseline zooms the rectified view in."""
+    t = np.asarray(T, np.float64).ravel()
+    tilt = float(np.degrees(np.arctan2(np.hypot(t[1], t[2]), abs(t[0]))))
+    log.info(
+        "right camera from the left: x %+.1f, y %+.1f, z %+.1f mm (%.1f deg off the x axis)",
+        *t,
+        tilt,
+    )
+    if tilt > max_tilt_deg:
+        log.warning(
+            "the baseline is %.1f deg off the image x axis (limit %g, GCS_CALIB_MAX_TILT_DEG). "
+            "Either the lenses really aren't level and side by side (measure them), or the "
+            "solve is poorly constrained: recapture with a rigid board, tilted 30-45 deg in "
+            "several directions and reaching the image corners. Rectification rotates the "
+            "images by about that angle, which zooms the rectified view in.",
+            tilt,
+            max_tilt_deg,
+        )
 
 
 def solve(args: argparse.Namespace) -> None:
@@ -345,48 +455,12 @@ def solve(args: argparse.Namespace) -> None:
     mono_flags = cv.CALIB_FIX_K3 if args.fix_k3 else 0
     if args.fix_k3:
         log.info("k3 fixed at 0")
-    K_l, D_l, rms_l = _calibrate_mono(
-        "left", [(s, l) for s, l, _ in views if l is not None], objp, size, mono_flags
-    )
-    K_r, D_r, rms_r = _calibrate_mono(
-        "right", [(s, r) for s, _, r in views if r is not None], objp, size, mono_flags
-    )
-
-    stereo = [(l, match_orientation(l, r)) for _, l, r in views if l is not None and r is not None]
-    if len(stereo) < MIN_VIEWS:
-        sys.exit(
-            f"board found in both cameras in only {len(stereo)} pairs, need at least {MIN_VIEWS}"
-        )
-    rms_s, _, _, _, _, R, T, E, F = cv.stereoCalibrate(
-        [objp] * len(stereo),
-        [l for l, _ in stereo],
-        [r for _, r in stereo],
-        K_l,
-        D_l,
-        K_r,
-        D_r,
-        size,
-        criteria=criteria,
-        flags=cv.CALIB_FIX_INTRINSIC,
-    )
-    log.info(
-        "stereo: %d pairs, RMS reprojection error %.3f px, baseline %.1f mm",
-        len(stereo),
-        rms_s,
-        float(np.linalg.norm(T)),
-    )
+    fit, stereo, views = _drop_outliers(views, objp, size, mono_flags, args.reject)
+    check_baseline(fit["T"], args.max_tilt_deg)
 
     calib = {
         "image_size": np.array(size),
-        "K_l": K_l,
-        "D_l": D_l,
-        "K_r": K_r,
-        "D_r": D_r,
-        "R": R,
-        "T": T,
-        "E": E,
-        "F": F,
-        "rms": np.array([rms_l, rms_r, rms_s]),
+        **fit,
         "pattern": np.array(args.pattern),
         "square_mm": np.array(args.square_mm),
     }
@@ -412,6 +486,12 @@ def check_rectification(calib, stereo, views, args) -> None:
         "rectified row mismatch: mean %.2f px, max %.2f px (well under 1 px is good)",
         dy.mean(),
         dy.max(),
+    )
+    log.info(
+        "rectified focal length %.0f px, %.2fx the left camera's (zoom at GCS_ALPHA=%g)",
+        rect.focal_px,
+        rect.focal_px / float(calib["K_l"][0, 0]),
+        config.ALPHA,
     )
 
     stem = next(s for s, l, r in views if l is not None and r is not None)
@@ -476,6 +556,20 @@ def main() -> None:
         default=config.FIX_K3,
         help="hold the r^6 distortion term k3 at 0 (steadier fit for narrow lenses, "
         f"default {config.FIX_K3})",
+    )
+    sol.add_argument(
+        "--reject",
+        type=float,
+        default=config.CALIB_REJECT,
+        help="drop pairs whose error is above this many times the median, then re-solve "
+        f"(0 = keep all, default {config.CALIB_REJECT})",
+    )
+    sol.add_argument(
+        "--max-tilt-deg",
+        type=float,
+        default=config.CALIB_MAX_TILT_DEG,
+        help="warn when the baseline is further than this off the image x axis "
+        f"(default {config.CALIB_MAX_TILT_DEG})",
     )
     sol.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     sol.add_argument("--show", action="store_true", help="show the rectification check in a window")

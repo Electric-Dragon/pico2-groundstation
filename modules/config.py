@@ -62,6 +62,10 @@ PATTERN: str = _get("GCS_PATTERN", "8x5")
 SQUARE_MM: float | None = _get("GCS_SQUARE_MM", None, float)
 ALPHA: float = _get("GCS_ALPHA", 0.0, float)
 FIX_K3: bool = _get("GCS_FIX_K3", False, _bool)  # hold distortion k3 at 0 in `calibrate solve`
+## `calibrate solve` drops pairs whose error is above this many times the median; 0 = keep all
+CALIB_REJECT: float = _get("GCS_CALIB_REJECT", 2.0, float)
+## warn when the baseline points more than this far off the image x axis (cameras not level)
+CALIB_MAX_TILT_DEG: float = _get("GCS_CALIB_MAX_TILT_DEG", 5.0, float)
 
 ## ---- depth (stereo matching) ----
 DEPTH_ALGO: str = _get("GCS_DEPTH_ALGO", "sgbm")  # sgbm | census-sgm | elas | hitnet | crestereo

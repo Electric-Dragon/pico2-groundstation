@@ -146,13 +146,31 @@ auto-capture, `q` quits. Pairs go to `data/calib/`.
 
 ```bash
 uv run python -m modules.calibrate capture
+uv run python -m modules.calibrate capture --scale 3            # bigger preview window
+uv run python -m modules.calibrate capture --images data/calib2 # save to another folder
+uv run python -m modules.calibrate capture --headless --target 30   # auto-capture, stop at 30
 ```
 
 **3. Solve the calibration.** Writes `data/calib.npz` and `data/rectify_check.png`.
 
 ```bash
 uv run python -m modules.calibrate solve --square-mm 30   # or set GCS_SQUARE_MM
+uv run python -m modules.calibrate solve --show           # also show rectify_check.png in a window
+uv run python -m modules.calibrate solve --images data/calib2 --output data/calib2.npz
 ```
+
+`--pattern` (default `8x5`, `GCS_PATTERN`) and `--images` (default `data/calib/`) work
+for both subcommands. A calibration written elsewhere is used with `--calib PATH` on
+`rectify`, `main.py` and `depth.tune`.
+
+Pairs whose reprojection error is more than `--reject` (`GCS_CALIB_REJECT`, default 2)
+times the median are dropped and the solve is repeated; the log lists them so they can
+be deleted or recaptured (`--reject 0` keeps every pair). Usual causes are a bent paper
+board and a board that moved between the two exposures. The log also gives the right
+camera's offset from the left, and warns when the baseline is more than
+`--max-tilt-deg` (`GCS_CALIB_MAX_TILT_DEG`, 5°) off the image x axis: the lenses aren't
+level, or the solve is poorly constrained. Rectification rotates the images by about
+that angle, which zooms the rectified view in (the log shows the zoom).
 
 If the distortion fit goes wild (a large `k3`, odd focal lengths or baseline), add
 `--fix-k3` (or `GCS_FIX_K3=true`) to hold the r⁶ distortion term at 0.
