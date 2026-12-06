@@ -938,6 +938,15 @@ class Tuner:
     ## -- actions --
 
     def export(self) -> None:
+        ## The sliders allow combinations the matchers refuse (e.g. P1 >= P2, also when P1 or
+        ## P2 is 0 = auto from the block size); written to .env they would stop every depth
+        ## command at startup, so check them the way those commands will.
+        try:
+            build_matcher(self.algo, self.s, self.matchers)
+        except ValueError as e:
+            log.warning("not exported, %s rejects these settings: %s", self.algo, e)
+            self.say(f"not exported: {e}")
+            return
         lines = env_lines(self.algo, self.s)
         path = self.burst / f"tuned-{datetime.now().strftime('%H%M%S')}.env"
         path.write_text("\n".join(lines) + "\n")
