@@ -7,8 +7,9 @@ grayscale frames over UDP, split into row chunks. This repo is the receiving end
 It rebuilds the frames, pairs left and right, calibrates the stereo rig,
 rectifies the pairs and computes disparity/depth with a choice of stereo matchers.
 A separate package, `polytope3d`, turns a depth image into obstacle polytopes
-(bounding shapes) for planning; `modules/obstacles.py` feeds it the live depth
-(`main.py --obstacles`).
+(bounding shapes) for planning; `modules/obstacles.py` feeds it the live depth.
+`uv run main.py` opens everything in one browser cockpit (`modules/ui.py`): 3D view,
+top-down map, camera, disparity and every matcher and obstacle setting, live.
 
 ```
 Pico 2 W ──UDP chunks──▶ receiver ─▶ assembler ─▶ StereoPair ─▶ rectify ─▶ depth (sgbm | census-sgm | elas | hitnet | crestereo)
@@ -37,10 +38,11 @@ modules/
     models.py      downloads their models to data/models/
     common.py      shared cost-volume helpers (WTA, left/right check, speckles)
     wls.py         optional edge-aware WLS post-filter, wraps any matcher (--wls)
-    cli.py         live viewer, also behind main.py
+    cli.py         live OpenCV viewer, also behind main.py --headless / --legacy
     tune.py        capture a still burst, then tune matcher settings on it by eye
   obstacles.py   disparity → DepthFrame (metres, rectified intrinsics) → polytope3d; drawing
-main.py          entry point: live depth (same as python -m modules.depth)
+  ui.py          browser cockpit served on http://127.0.0.1:8080 (behind main.py)
+main.py          entry point: the cockpit; --headless / --legacy run python -m modules.depth
 src/polytope3d/  depth image → point cloud → floor removal → clusters → polytopes
   contracts.py     Intrinsics, DepthFrame (float32 metres), Plane
   polytope.py      Polytope (H-representation A x <= b), DegenerateGeometry
@@ -53,11 +55,11 @@ src/polytope3d/  depth image → point cloud → floor removal → clusters → 
   safety.py          too-close check: exact distance from a point/sphere to each polytope
   iris.py            IRIS-style convex free-space region around a seed, avoiding obstacles
   wire.py            binary packet (CRC32) for sending polytopes to the Pico / a planner
-  io.py              DepthFrame .npz save/load (recordings, main.py --record)
+  io.py              DepthFrame .npz save/load (recordings, --record)
   viewer.py          Open3D geometry helpers for scripts/view3d.py
   benchmark.py       sequence evaluation: timings, quality, temporal jitter, CSV/JSON
   metrics.py, synthetic.py, scenes.py  volume/gap/containment metrics; synthetic scenes
-scripts/         demo.py, compare_algos.py, benchmark.py, view3d.py (see below)
+scripts/         demo.py, compare_algos.py, benchmark.py (see below); view3d.py forwards to main.py
 tests/           pytest suite for polytope3d
 data/            runtime output: calibration images, calib.npz, snapshots (gitignored)
 .env.example     every setting with its default
@@ -134,9 +136,10 @@ uv run python -m modules.receiver --port 5006 --source 192.168.1.42   # override
 ```
 
 Every command that listens to the Pico (`receiver`, `calibrate capture`, `rectify`,
-`main.py`, `depth.tune capture`) takes `--port` (`GCS_PORT`), `--host` (address to bind,
+`modules.depth`, `depth.tune capture`) takes `--port` (`GCS_PORT`), `--host` (address to bind,
 `GCS_HOST`, default `0.0.0.0` = all interfaces) and `--source` (only accept chunks from
-this IP, `GCS_SOURCE`). Each command's `--help` lists the rest.
+this IP, `GCS_SOURCE`). The cockpit (`main.py`) takes `--port` only and uses `GCS_HOST` /
+`GCS_SOURCE` from `.env`. Each command's `--help` lists the rest.
 
 `incomplete` counts frames lost to dropped chunks, `partial` counts frames used
 anyway with up to `GCS_MAX_MISSING_PCT` % of their rows filled in
@@ -144,7 +147,7 @@ anyway with up to `GCS_MAX_MISSING_PCT` % of their rows filled in
 mismatch (a sync problem). The `link:` line gives chunks/s and, for frames
 that went incomplete in that interval, the share of their rows that never
 arrived: a low % means a few chunks lost per frame, a high % means the link
-dropped out. The live depth view (`main.py`) logs the same line every 5 s and
+dropped out. The live depth view (`modules.depth`) logs the same line every 5 s and
 shows fps bottom-left, or `no frames for N s` in red while the stream is stalled.
 
 **2. Capture calibration images.** A preview window shows the detected corners
@@ -168,7 +171,7 @@ uv run python -m modules.calibrate solve --images data/calib2 --output data/cali
 
 `--pattern` (default `8x5`, `GCS_PATTERN`) and `--images` (default `data/calib/`) work
 for both subcommands. A calibration written elsewhere is used with `--calib PATH` on
-`rectify`, `main.py` and `depth.tune`.
+`rectify`, `modules.depth`, `main.py` and `depth.tune`.
 
 Pairs whose reprojection error is more than `--reject` (`GCS_CALIB_REJECT`, default 2)
 times the median are dropped and the solve is repeated; the log lists them so they can
@@ -189,29 +192,40 @@ live row mismatch, which is a quick way to check the calibration still holds.
 uv run python -m modules.rectify --pattern 8x5
 ```
 
-**5. Depth.** Shows the rectified left image next to the colour-coded disparity
-(warm = near, black = no match), the matching time and the distance at the
-centre. `--algo` picks the matcher (default `sgbm`, or `GCS_DEPTH_ALGO`).
+**5. Cockpit.** `main.py` serves a local web page (http://127.0.0.1:8080, opened
+in the browser; no internet needed) with the whole pipeline in one window. See
+[The cockpit](#the-cockpit-mainpy) below.
 
 ```bash
-uv run main.py                          # same as: uv run python -m modules.depth
-uv run main.py --algo census-sgm
-uv run main.py --algo elas --num-disparities 48
+uv run main.py                                  # live Pico stream
+uv run main.py --depth-algo elas --algo hull_simple --wls
+```
+
+**6. Depth (OpenCV viewer).** `python -m modules.depth` is the plain live depth view:
+the rectified left image next to the colour-coded disparity (warm = near, black = no
+match), the matching time and the distance at the centre. `--algo` picks the matcher
+(default `sgbm`, or `GCS_DEPTH_ALGO`). `uv run main.py --legacy ...` and
+`uv run main.py --headless ...` run the same viewer.
+
+```bash
+uv run python -m modules.depth
+uv run python -m modules.depth --algo census-sgm
+uv run python -m modules.depth --algo elas --num-disparities 48
 
 # learned matchers: download their models once (~50 s; 3 MB + 22 MB kept in data/models/)
 uv run python -m modules.depth.models
 uv run python -m modules.depth.models hitnet          # just one
 uv run python -m modules.depth.models --force         # download again (e.g. a corrupt file)
-uv run main.py --algo hitnet
-uv run main.py --algo crestereo
+uv run python -m modules.depth --algo hitnet
+uv run python -m modules.depth --algo crestereo
 
 # once on a saved pair, e.g. a calibration capture (rectified with data/calib.npz,
 # or pass --rectified); writes data/disparity.png
-uv run main.py --algo elas --images data/calib/0000_L.png data/calib/0000_R.png
+uv run python -m modules.depth --algo elas --images data/calib/0000_L.png data/calib/0000_R.png
 
 # edge-aware WLS post-filter (any --algo): removes outliers and smooths surfaces
-uv run main.py --wls
-uv run main.py --wls --wls-fill         # also fill holes (guesses; off by default)
+uv run python -m modules.depth --wls
+uv run python -m modules.depth --wls --wls-fill   # also fill holes (guesses; off by default)
 ```
 
 | `--algo` | Speed (320×320, 48 disparities, M-series Mac) | Notes |
@@ -244,6 +258,37 @@ for each model.
 
 New algorithms go in `modules/depth/<name>.py` as a `StereoMatcher` subclass,
 registered in `ALGORITHMS` in `modules/depth/__init__.py`.
+
+### The cockpit (`main.py`)
+
+```bash
+uv run main.py                                   # live Pico UDP stream
+uv run main.py --scene stress                    # synthetic scene (simple | stress), no camera
+uv run main.py --recording data/run01            # replay recorded DepthFrame .npz files
+uv run main.py --images data/calib/0000_L.png data/calib/0000_R.png   # one stereo pair
+uv run main.py --record data/run02               # live, recording from the start
+uv run main.py --depth-algo hitnet --algo vhacd --max-range 3 --too-close 1.5 --no-floor
+```
+
+The page shows an interactive 3D view (drag to orbit, scroll to zoom, shift-drag to
+pan, double-click to reset) with the point cloud, polytopes and too-close lines, the
+top-down map, the rectified left image with polytope outlines, the colour depth /
+disparity map and the raw left | right pair. The sidebar has every matcher setting
+(per algorithm, as in `depth.tune`, plus WLS) and every obstacle setting
+(polytope fitter, clustering, floor and outliers, stereo margin, tracker, safety);
+changes apply immediately (a combination the stage rejects, such as a max margin below
+the margin, isn't applied and shows in the status line). The obstacle settings are
+those of `modules.obstacles.ObstacleStage`, the same stage `--obstacles` runs, so both
+views find the same obstacles. Buttons: **Pause**, **Record** (DepthFrame `.npz` to
+`--record` or `data/rec_<time>/`), **Prev / Next** (recordings), **Print .env**
+(prints the current settings as `.env` lines to the terminal) and **Pico Link Log**
+(the receiver's pairs/s and drop counters). Ctrl+C in the terminal stops it.
+
+Flags: `--depth-algo` (matcher, `GCS_DEPTH_ALGO`), `--algo` (polytope fitter,
+`GCS_OBSTACLE_ALGO`), `--wls` / `--no-wls`, `--floor` / `--no-floor` (synthetic
+scenes always remove the floor), `--max-range`, `--too-close`, `--calib`, `--port`,
+`--record DIR`, `--seed` (scene noise). Note that `--algo` here is the fitter, not
+the matcher as in `modules.depth`.
 
 ### Tuning the matcher by eye
 
@@ -304,18 +349,22 @@ a warning is logged when that starts (and an info line when it clears). Headless
 it logs the obstacle count, distances and too-close state.
 
 ```bash
-uv run main.py --obstacles                           # aabb boxes, depth up to 4 m
-uv run main.py --obstacles --obstacle-algo hull_simple --max-range 3
-uv run main.py --obstacles --images data/calib/0000_L.png data/calib/0000_R.png
+uv run python -m modules.depth --obstacles                # aabb boxes, depth up to 4 m
+uv run python -m modules.depth --obstacles --obstacle-algo hull_simple --max-range 3
+uv run python -m modules.depth --obstacles --images data/calib/0000_L.png data/calib/0000_R.png
 
 # development views (each implies --obstacles)
-uv run main.py --top-down               # + bird's-eye view (own window; panel in snapshots)
-uv run main.py --3d                     # + Open3D window with the point cloud (needs a display)
-uv run main.py --3d --top-down --obstacle-algo vhacd
+uv run python -m modules.depth --top-down     # + bird's-eye view (own window; panel in snapshots)
+uv run python -m modules.depth --3d           # + Open3D window with the point cloud (needs a display)
+uv run python -m modules.depth --3d --top-down --obstacle-algo vhacd
 
 # save every frame's depth as a DepthFrame .npz, for offline tuning / benchmarking
-uv run main.py --record data/run01
+uv run python -m modules.depth --record data/run01
+uv run main.py --headless --obstacles         # headless obstacle log (Docker / SSH)
 ```
+
+The cockpit (`uv run main.py`) shows all of these views at once in the browser; the
+OpenCV viewer is the lighter alternative and the one that runs headless.
 
 `--obstacle-algo` takes any fitter in `polytope3d.algos`: the single-polytope
 `aabb`, `obb`, `kdop14`, `kdop26`, `hull`, `hull_simple`, or the multi-part
@@ -341,8 +390,7 @@ Docker; use `--top-down` there. To have them on every run, set
 `GCS_OBSTACLE_TOP_DOWN=true` / `GCS_OBSTACLE_3D=true` in `.env`
 (`--no-top-down` / `--no-3d` turn them off for one run). `GCS_OBSTACLE_3D` is
 skipped with a warning when there's no display; `--3d` on the command line is an
-error then. `scripts/view3d.py --live` is the 3D window
-alone, with M to cycle fitters.
+error then.
 
 Around the generic pipeline, `modules/obstacles.py` adds filters for how stereo
 depth behaves (error grows with Z², point spacing grows with Z, edges smear):
@@ -384,7 +432,7 @@ Other parts of `polytope3d` for consumers of the polytopes:
   offsets (24 B for a box); others send each plane's normal and offset. Offsets
   are rounded up to float32, so a polytope never shrinks in transit.
 - `io.save_frame()` / `load_frame()` / `list_sequence()`: DepthFrame `.npz`
-  files, as written by `main.py --record`.
+  files, as written by `--record` and the cockpit's Record button.
 
 The scripts use synthetic scenes (`polytope3d.scenes`: `simple`, `stress`) or a
 recorded `.npz` folder, and save figures to `scratch/` (gitignored):
@@ -398,18 +446,15 @@ uv run python scripts/benchmark.py --scene stress --frames 10
 uv run python scripts/benchmark.py --scene stress --sweep   # + noise/dropout sweep
 uv run python scripts/benchmark.py --recording data/run01 --no-floor --range-norm
 
-# interactive Open3D 3D view: M cycles the fitter, N/P step frames, Q quits;
-# obstacles within --threshold m (default GCS_OBSTACLE_TOO_CLOSE) are drawn red
-uv run python scripts/view3d.py --scene stress --threshold 3.0
-uv run python scripts/view3d.py --recording data/run01 --no-floor --range-norm
-uv run python scripts/view3d.py --live --method hull_simple --depth-algo hitnet --wls
+# interactive 3D view of a scene or recording: the cockpit
+uv run main.py --scene stress --too-close 3.0
+uv run main.py --recording data/run01 --no-floor
 ```
 
-`view3d.py --live` runs the same obstacle stage as `main.py --obstacles`
-(`modules.obstacles.ObstacleStage`: flying-pixel filter, range-normalized
-outliers, depth-error margin, tracker, too-close check) with the same `GCS_*`
-defaults, including floor removal off, so the 3D view matches the 2D one. Its
-`--depth-algo` takes any matcher (default `GCS_DEPTH_ALGO`).
+`scripts/view3d.py` is deprecated: it prints a note and runs `main.py` with the same
+arguments, so use `main.py`'s flags (`--scene`, `--recording`, `--algo`,
+`--depth-algo`, `--too-close`, ...); its old `--live`, `--method` and `--threshold`
+are gone.
 
 ## Tests and lint
 
@@ -425,7 +470,8 @@ CI (`.github/workflows/ci.yml`) runs `ruff check` and `ruff format --check` on
 
 ## Running with Docker
 
-The container is headless: no windows. Everything else is the same. `.env` is
+The container is headless: no windows, and no cockpit (it serves on 127.0.0.1
+inside the container). Everything else is the same. `.env` is
 passed in as environment variables, and `./data` is mounted at `/app/data`, so
 calibration images and results are shared with the host.
 
@@ -444,8 +490,9 @@ docker compose run --rm gcs python -m modules.calibrate solve
 # rectified stream: logs, and rewrites data/rectified.png every 5 s
 docker compose run --rm --service-ports gcs python -m modules.rectify --headless --pattern 8x5
 
-# depth: logs, and rewrites data/disparity.png every 5 s
+# depth: logs, and rewrites data/disparity.png every 5 s (--headless = the OpenCV viewer's CLI)
 docker compose run --rm --service-ports gcs python main.py --headless --algo elas
+docker compose run --rm --service-ports gcs python main.py --headless --obstacles
 
 # tuning burst: saves 20 still pairs to data/tune/<time>/, then run `tune view` on the host
 docker compose run --rm --service-ports gcs python -m modules.depth.tune capture --headless
