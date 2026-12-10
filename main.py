@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=1, help="synthetic scene noise seed")
     args = parser.parse_args(raw)
 
+    from modules.obstacles import ObstacleStage
     from modules.ui import LiveParams, run_ui
 
     mode = (
@@ -55,17 +56,20 @@ def main(argv: list[str] | None = None) -> None:
         if args.images
         else "live"
     )
-    params = LiveParams(
-        depth_algo=args.depth_algo,
-        wls=args.wls,
-        algo=args.algo,
-        max_range=args.max_range,
-        too_close=args.too_close,
-        remove_floor=args.floor if mode != "scene" else True,
-    )
+    params = LiveParams(depth_algo=args.depth_algo, wls=args.wls)
+    try:
+        stage = ObstacleStage(
+            algo=args.algo,
+            max_range=args.max_range,
+            too_close=args.too_close,
+            floor=args.floor if mode != "scene" else True,
+        )
+    except ValueError as e:
+        parser.error(str(e))
     run_ui(
         mode=mode,
         params=params,
+        stage=stage,
         scene_name=args.scene or "stress",
         seed=args.seed,
         recording_dir=args.recording,

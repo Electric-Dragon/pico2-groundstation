@@ -24,13 +24,14 @@ Stereo-specific filtering around polytope3d's generic pipeline:
   - ObstacleTracker reports an obstacle only once it persists over several frames.
   - check_safety() flags polytopes (margin included) too close to the camera.
 
-ObstacleStage is shared by `modules.depth --obstacles` and `scripts/view3d.py --live`,
-so both show the same obstacles.
+ObstacleStage is shared by `modules.depth --obstacles` and the cockpit (`modules/ui.py`),
+so both show the same obstacles. The cockpit also runs it on synthetic scenes and
+recordings (`run_frame`, no rectification).
 """
 
 import logging
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 
 import cv2 as cv
 import numpy as np
@@ -161,20 +162,8 @@ def pipeline_config(
     max_range: float = config.OBSTACLE_MAX_RANGE,
     remove_floor: bool = config.OBSTACLE_FLOOR,
 ) -> PipelineConfig:
-    """Pipeline settings for live stereo: one fitter, outlier statistics normalized by
-    range, and (if remove_floor) a floor tolerance that grows with Z² like stereo depth
-    error does. Floor removal is off by default: on a drone the floor may be out of view
-    and RANSAC would then remove some other plane, such as a wall. The margin is left at
-    0; inflate() adds a distance-dependent one. Placeholders until tuned."""
-    return PipelineConfig(
-        max_range=max_range,
-        remove_floor=remove_floor,
-        floor_threshold=0.02,
-        floor_threshold_per_z2=0.01,
-        outlier_range_normalized=True,
-        eps=0.08,
-        algorithms=(algo,),
-    )
+    """ObstacleStage's pipeline settings with the other settings at their defaults."""
+    return ObstacleStage(algo=algo, max_range=max_range, floor=remove_floor).pipeline()
 
 
 def depth_error_m(
@@ -193,19 +182,21 @@ def centre_m(obstacle) -> np.ndarray:
 
 def inflate(
     result: PipelineResult,
-    r: Rectification,
+    r: Rectification | None,
     margin: float = config.OBSTACLE_MARGIN,
     disp_err_px: float = config.OBSTACLE_DISP_ERR,
     max_margin: float = config.OBSTACLE_MAX_MARGIN,
 ) -> PipelineResult:
     """Copy of `result` with every polytope grown by margin + depth error at the obstacle's
     median Z, capped at max_margin. The error is mostly along the viewing ray, so growing
-    in every direction is conservative sideways."""
+    in every direction is conservative sideways. Without a rectification (depth that
+    didn't come from this rig, e.g. a synthetic scene) only the base margin is added."""
     if margin < 0 or disp_err_px < 0 or max_margin < margin:
         raise ValueError("need margin >= 0, disp_err >= 0 and max_margin >= margin")
     obstacles = []
     for o in result.obstacles:
-        m = min(margin + depth_error_m(float(centre_m(o)[2]), r, disp_err_px), max_margin)
+        err = depth_error_m(float(centre_m(o)[2]), r, disp_err_px) if r is not None else 0.0
+        m = min(margin + err, max_margin)
         polys = {name: [p.inflated(m) for p in parts] for name, parts in o.polytopes.items()}
         obstacles.append(replace(o, polytopes=polys))
     return replace(result, obstacles=obstacles)
@@ -337,11 +328,29 @@ def check_safety(
 class ObstacleStage:
     """The obstacle stage on one disparity map: depth frame (flying pixels removed,
     strided) -> polytope3d with one fitter -> margin -> tracker (if any) -> too-close
-    check. `algo` may be changed between runs."""
+    check. `algo` may be changed between runs; `replace(stage, ...)` gives a validated
+    copy with other settings (and the same tracker).
+
+    Pipeline settings for live stereo: outlier statistics normalized by range, and (if
+    floor) a floor tolerance that grows with Z² like stereo depth error does. Floor
+    removal is off by default: on a drone the floor may be out of view and RANSAC would
+    then remove some other plane, such as a wall. The pipeline's margin is left at 0;
+    inflate() adds a distance-dependent one. Placeholders until tuned."""
 
     algo: str = config.OBSTACLE_ALGO
     max_range: float = config.OBSTACLE_MAX_RANGE
+    min_range: float = 0.3
+    voxel_size: float = 0.03
+    outlier_k: int = 16
+    outlier_std_ratio: float = 2.0
+    range_normalized: bool = True
     floor: bool = config.OBSTACLE_FLOOR
+    floor_threshold: float = 0.02
+    floor_threshold_per_z2: float = 0.01
+    floor_max_tilt_deg: float = 30.0
+    cluster_method: str = "euclidean"
+    eps: float = 0.08
+    min_points: int = 10
     edge_px: float = config.OBSTACLE_EDGE_PX
     stride: int = config.OBSTACLE_STRIDE
     margin: float = config.OBSTACLE_MARGIN
@@ -362,18 +371,48 @@ class ObstacleStage:
         self.pipeline()  # unknown fitter, bad range
 
     def pipeline(self) -> PipelineConfig:
-        return pipeline_config(self.algo, self.max_range, self.floor)
+        return PipelineConfig(
+            min_range=self.min_range,
+            max_range=self.max_range,
+            voxel_size=self.voxel_size,
+            outlier_k=self.outlier_k,
+            outlier_std_ratio=self.outlier_std_ratio,
+            outlier_range_normalized=self.range_normalized,
+            remove_floor=self.floor,
+            floor_threshold=self.floor_threshold,
+            floor_threshold_per_z2=self.floor_threshold_per_z2,
+            floor_max_tilt_deg=self.floor_max_tilt_deg,
+            cluster_method=self.cluster_method,
+            eps=self.eps,
+            min_points=self.min_points,
+            algorithms=(self.algo,),
+        )
+
+    def settings(self) -> dict:
+        """The plain settings (everything but the tracker and the last frame)."""
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name in _STAGE_SETTINGS}
 
     def run(
         self, disp: np.ndarray, r: Rectification, frame_id: int = 0, t_capture_us: int = 0
     ) -> tuple[PipelineResult, SafetyReport | None]:
         frame = to_depth_frame(disp, r, frame_id, t_capture_us, self.edge_px, self.stride)
+        return self.run_frame(frame, r)
+
+    def run_frame(
+        self, frame: DepthFrame, r: Rectification | None = None
+    ) -> tuple[PipelineResult, SafetyReport | None]:
+        """The stage from a depth frame on. With r None (a frame that didn't come from the
+        rig, e.g. a synthetic scene) the margin has no depth-error term and the tracker
+        is skipped."""
         self.last_frame = frame  # for viewers that show the whole scene
         result = run_pipeline(frame, self.pipeline())
         result = inflate(result, r, self.margin, self.disp_err, self.max_margin)
-        if self.tracker is not None:
+        if self.tracker is not None and r is not None:
             result = self.tracker.update(result, r)
         return result, check_safety(result, self.algo, self.too_close, self.body_radius)
+
+
+_STAGE_SETTINGS = tuple(f.name for f in fields(ObstacleStage) if f.init and f.name != "tracker")
 
 
 def alert_text(report: SafetyReport) -> str:
