@@ -1,4 +1,4 @@
-"""End-to-end pipeline: DepthFrame -> floor -> obstacle clusters -> polytopes, with timings."""
+"""End-to-end pipeline: DepthFrame -> edge filter -> floor -> downsample -> outliers -> clusters -> polytopes."""
 
 import time
 from contextlib import contextmanager
@@ -13,6 +13,7 @@ from polytope3d.clustering import (
 )
 from polytope3d.polytope import DegenerateGeometry
 from polytope3d.preprocessing import (
+    filter_depth_edges,
     fit_floor_plane,
     remove_statistical_outliers,
     split_by_plane,
@@ -25,11 +26,13 @@ DEFAULT_ALGORITHMS = ("aabb", "obb", "kdop14", "kdop26", "hull", "hull_simple")
 
 @dataclass(frozen=True)
 class PipelineConfig:
-    """All tunable settings in one place. The numbers are placeholders to be tuned on real data."""
+    """All tunable settings in one place."""
 
     min_range: float = 0.3
     max_range: float = 6.0
+    depth_edge_m: float = 0.0
     voxel_size: float = 0.03
+    min_voxel_points: int = 1
     outlier_k: int = 16
     outlier_std_ratio: float = 2.0
     outlier_range_normalized: bool = False
@@ -48,8 +51,17 @@ class PipelineConfig:
     def __post_init__(self):
         if not 0 < self.min_range < self.max_range:
             raise ValueError("need 0 < min_range < max_range")
-        if self.voxel_size < 0 or self.eps <= 0 or self.min_points < 1 or self.margin < 0:
-            raise ValueError("voxel_size >= 0, eps > 0, min_points >= 1 and margin >= 0 required")
+        if (
+            self.depth_edge_m < 0
+            or self.voxel_size < 0
+            or self.min_voxel_points < 1
+            or self.eps <= 0
+            or self.min_points < 1
+            or self.margin < 0
+        ):
+            raise ValueError(
+                "depth_edge_m >= 0, voxel_size >= 0, min_voxel_points >= 1, eps > 0, min_points >= 1 and margin >= 0 required"
+            )
         if self.cluster_method not in ("euclidean", "dbscan"):
             raise ValueError("cluster_method must be 'euclidean' or 'dbscan'")
         unknown = set(self.algorithms) - set(ALGORITHMS) - set(MULTI_ALGORITHMS)
@@ -92,14 +104,13 @@ def _fit(name, points, obstacle_id):
 
 
 def run_pipeline(frame, config=None):
-    """Run every stage on one DepthFrame. A stage that cannot proceed adds a warning; it does
-    not stop the run. In particular, if no floor is found, all points are treated as obstacle
-    candidates and a warning is recorded. With config.remove_floor False the floor stage is
-    skipped: floor is None, every point is an obstacle candidate and nothing is warned."""
+    """Run every stage on one DepthFrame."""
     config = config or PipelineConfig()
     timings, counts, warnings = {}, {}, []
 
     with _timed(timings, "reconstruct"):
+        if config.depth_edge_m > 0:
+            frame = filter_depth_edges(frame, config.depth_edge_m)
         points = depth_to_points(frame, config.min_range, config.max_range)
     counts["points"] = len(points)
     if len(points) < 3:
@@ -128,20 +139,25 @@ def run_pipeline(frame, config=None):
                 )
     counts["above_floor"] = len(above)
 
-    with _timed(timings, "outliers"):
-        above = remove_statistical_outliers(
-            above, config.outlier_k, config.outlier_std_ratio, config.outlier_range_normalized
-        )
-    counts["after_outliers"] = len(above)
-
     with _timed(timings, "downsample"):
-        coarse = voxel_downsample(above, config.voxel_size) if config.voxel_size > 0 else above
+        coarse = (
+            voxel_downsample(above, config.voxel_size, min_points=config.min_voxel_points)
+            if config.voxel_size > 0
+            else above
+        )
     counts["downsampled"] = len(coarse)
+
+    with _timed(timings, "outliers"):
+        coarse = remove_statistical_outliers(
+            coarse, config.outlier_k, config.outlier_std_ratio, config.outlier_range_normalized
+        )
+    counts["after_outliers"] = len(coarse)
 
     with _timed(timings, "cluster"):
         label_fn = euclidean_labels if config.cluster_method == "euclidean" else dbscan_labels
         coarse_labels = label_fn(coarse, config.eps, config.min_points)
-        labels = propagate_labels(coarse, coarse_labels, above, config.eps)
+        prop_r = max(config.voxel_size, 0.01) if config.voxel_size > 0 else config.eps
+        labels = propagate_labels(coarse, coarse_labels, above, prop_r)
     clusters = cluster_indices(labels)
     counts["clusters"] = len(clusters)
 

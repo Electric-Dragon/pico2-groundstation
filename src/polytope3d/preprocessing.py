@@ -1,9 +1,36 @@
-"""Point-cloud cleanup: workspace crop, voxel downsampling, outlier removal, floor removal."""
+"""Point-cloud cleanup: depth-edge filter, workspace crop, voxel downsampling, outlier removal, floor removal."""
+
+from dataclasses import replace
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from polytope3d.contracts import Plane
+from polytope3d.contracts import DepthFrame, Plane
+
+
+def filter_depth_edges(frame: DepthFrame, max_jump_m: float = 0.08) -> DepthFrame:
+    """Mask pixels adjacent to a depth discontinuity > max_jump_m (metres) to NaN.
+
+    Removes flying-pixel bridges between foreground and background objects in 2D image
+    space before 3D projection. Works on both live frames and recorded .npz DepthFrames.
+    """
+    if max_jump_m <= 0:
+        return frame
+    d = frame.depth.astype(np.float32, copy=True)
+    valid = np.isfinite(d) & (d > 0)
+    edge = np.zeros(d.shape, dtype=bool)
+    # Horizontal neighbours
+    h_both = valid[:, :-1] & valid[:, 1:]
+    h_jump = h_both & (np.abs(d[:, :-1] - d[:, 1:]) > max_jump_m)
+    edge[:, :-1] |= h_jump
+    edge[:, 1:] |= h_jump
+    # Vertical neighbours
+    v_both = valid[:-1, :] & valid[1:, :]
+    v_jump = v_both & (np.abs(d[:-1, :] - d[1:, :]) > max_jump_m)
+    edge[:-1, :] |= v_jump
+    edge[1:, :] |= v_jump
+    d[edge] = np.nan
+    return replace(frame, depth=d)
 
 
 def crop_to_workspace(points, lo, hi):
@@ -15,10 +42,15 @@ def crop_to_workspace(points, lo, hi):
     return points[keep]
 
 
-def voxel_downsample(points, voxel_size):
-    """Replace all points inside each cubic voxel by their centroid. Returns float32."""
+def voxel_downsample(points, voxel_size, min_points=1):
+    """Replace all points inside each cubic voxel by their centroid. Returns float32.
+
+    Voxels with fewer than `min_points` raw points are dropped (kills isolated stereo speckles).
+    """
     if voxel_size <= 0:
         raise ValueError("voxel_size must be positive")
+    if min_points < 1:
+        raise ValueError("min_points must be >= 1")
     if len(points) == 0:
         return points
     cell = np.floor(points / voxel_size).astype(np.int64)
@@ -33,7 +65,10 @@ def voxel_downsample(points, voxel_size):
         [np.bincount(inverse, weights=points[:, k], minlength=len(counts)) for k in range(3)],
         axis=1,
     )
-    return (sums / counts[:, None]).astype(np.float32)
+    centroids = (sums / counts[:, None]).astype(np.float32)
+    if min_points > 1:
+        centroids = centroids[counts >= min_points]
+    return centroids
 
 
 def remove_statistical_outliers(points, k=16, std_ratio=2.0, range_normalized=False):
@@ -81,14 +116,7 @@ def fit_floor_plane(
     up=(0.0, -1.0, 0.0),
     seed=0,
 ):
-    """Fit the floor with RANSAC, then refine with least squares on its inliers.
-
-    A point is on the plane if |distance| <= threshold + threshold_per_z2 * Z**2 (metres).
-    Candidate planes whose normal is more than max_tilt_deg away from `up` are rejected,
-    so a large wall is never mistaken for the floor. The returned normal points toward
-    `up`; for a floor below the camera, plane.d is then the camera height.
-    Raises ValueError if no acceptable plane exists.
-    """
+    """Fit the floor with RANSAC, then refine with least squares on its inliers."""
     if points.ndim != 2 or points.shape[1] != 3:
         raise ValueError("points must be (N, 3)")
     if len(points) < 3:
@@ -119,10 +147,7 @@ def fit_floor_plane(
 
 
 def split_by_plane(points, plane, threshold=0.02, threshold_per_z2=0.0):
-    """Split points into (above, on_plane, below) using signed distance to the plane.
-
-    `above` is on the side the plane normal points to (the obstacle candidates for a floor).
-    """
+    """Split points into (above, on_plane, below) using signed distance to the plane."""
     dist = plane.signed_distance(points.astype(np.float64))
     tol = _tolerance(points, threshold, threshold_per_z2)
     return points[dist > tol], points[np.abs(dist) <= tol], points[dist < -tol]

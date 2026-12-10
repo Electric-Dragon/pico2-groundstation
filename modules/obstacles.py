@@ -340,7 +340,9 @@ class ObstacleStage:
     algo: str = config.OBSTACLE_ALGO
     max_range: float = config.OBSTACLE_MAX_RANGE
     min_range: float = 0.3
+    depth_edge_m: float = 0.0
     voxel_size: float = 0.03
+    min_voxel_points: int = 1
     outlier_k: int = 16
     outlier_std_ratio: float = 2.0
     range_normalized: bool = True
@@ -374,6 +376,8 @@ class ObstacleStage:
         return PipelineConfig(
             min_range=self.min_range,
             max_range=self.max_range,
+            depth_edge_m=self.depth_edge_m,
+            min_voxel_points=self.min_voxel_points,
             voxel_size=self.voxel_size,
             outlier_k=self.outlier_k,
             outlier_std_ratio=self.outlier_std_ratio,

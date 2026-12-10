@@ -156,7 +156,6 @@ class CockpitEngine:
         self._tracker_key = None
         self._tracker = None
 
-        # Continuous Pico UDP packet log (1 line/s in live mode)
         self._link_logs: deque[str] = deque(maxlen=200)
         self._link_streaming = False
         if mode == "live":
@@ -356,8 +355,6 @@ class CockpitEngine:
         return self._tracker
 
     def _snapshot(self, track: bool = False) -> tuple[LiveParams, ObstacleStage]:
-        """Copies of the current settings and obstacle stage for one run; with track, the
-        stage carries the (persistent) tracker, else none."""
         with self._lock:
             p, stage = replace(self.params), self.stage
         tracker = self._get_tracker(p, stage.disp_err) if track else None
@@ -375,7 +372,6 @@ class CockpitEngine:
         rect: Rectification | None = None,
         num_disp: int = config.NUM_DISPARITIES,
     ):
-        """Render one obstacle-stage result (stage.run / run_frame) into the panels."""
         frame = stage.last_frame
         depth_bgr = (
             colorize_disp(disp, num_disp)
@@ -592,7 +588,6 @@ class CockpitEngine:
                         with self._lock:
                             paused = self._paused
                             rec_on, rec_dir = self._recording, self._record_dir
-                        ## the tracker follows the stream, so re-runs on a paused pair skip it
                         p, stage = self._snapshot(track=not paused)
                         with self._lock:
                             ds = dict(self.depth_settings[p.depth_algo])
@@ -721,7 +716,6 @@ _HTML = r"""<!doctype html>
   #c3d:active { cursor: grabbing; }
   #raw-card { grid-column: 1 / span 2; }
 
-  /* Collapsible live Pico UDP packet log drawer */
   #log-drawer {
     display: none;
     flex: 0 0 185px;
@@ -1240,7 +1234,9 @@ async function init() {
   const polyBox = document.getElementById("poly-sliders");
   addSlider(polyBox, "Min range (m)", "min_range", 0.05, 2.0, 0.05, p.min_range);
   addSlider(polyBox, "Max range (m)", "max_range", 0.5, 10.0, 0.1, p.max_range);
+  addSlider(polyBox, "Depth jump edge (m)", "depth_edge_m", 0.0, 0.25, 0.01, p.depth_edge_m ?? 0.0);
   addSlider(polyBox, "Voxel size (m)", "voxel_size", 0.0, 0.10, 0.005, p.voxel_size);
+  addSlider(polyBox, "Min voxel points", "min_voxel_points", 1, 10, 1, p.min_voxel_points ?? 1);
   addSlider(polyBox, "Cluster eps (m)", "eps", 0.01, 0.30, 0.005, p.eps);
   addSlider(polyBox, "Min cluster points", "min_points", 3, 60, 1, p.min_points);
 
@@ -1254,15 +1250,15 @@ async function init() {
   addSlider(floorBox, "Outlier std ratio", "outlier_std_ratio", 0.5, 4.0, 0.1, p.outlier_std_ratio);
 
   const safeBox = document.getElementById("safety-sliders");
-  addSlider(safeBox, "Flying-px edge (px)", "edge_px", 0.0, 8.0, 0.5, p.edge_px);
-  addSlider(safeBox, "Pixel stride", "stride", 1, 4, 1, p.stride);
+  addSlider(safeBox, "Flying-px edge (px, live)", "edge_px", 0.0, 8.0, 0.5, p.edge_px);
+  addSlider(safeBox, "Pixel stride (live)", "stride", 1, 4, 1, p.stride);
   addSlider(safeBox, "Base margin (m)", "margin", 0.0, 0.30, 0.01, p.margin);
-  addSlider(safeBox, "Disp error (px)", "disp_err", 0.0, 2.0, 0.1, p.disp_err);
+  addSlider(safeBox, "Disp error (px, live)", "disp_err", 0.0, 2.0, 0.1, p.disp_err);
   addSlider(safeBox, "Max margin (m)", "max_margin", 0.05, 1.0, 0.05, p.max_margin);
   addSlider(safeBox, "Too-close alarm (m)", "too_close", 0.0, 5.0, 0.1, p.too_close);
   addSlider(safeBox, "Body radius (m)", "body_radius", 0.0, 1.0, 0.05, p.body_radius);
-  addText(safeBox, "Tracker confirm (N/M)", "tracker_confirm", p.tracker_confirm);
-  addSlider(safeBox, "Tracker hold (frames)", "tracker_hold", 0, 10, 1, p.tracker_hold);
+  addText(safeBox, "Tracker confirm (N/M, live)", "tracker_confirm", p.tracker_confirm);
+  addSlider(safeBox, "Tracker hold (frames, live)", "tracker_hold", 0, 10, 1, p.tracker_hold);
 
   pollLoop();
   setInterval(() => { if (logsOpen) refreshLogs(); }, 1000);
