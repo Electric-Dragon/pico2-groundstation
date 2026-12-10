@@ -30,7 +30,7 @@ import numpy as np
 from polytope3d.algos import ALL_ALGORITHMS
 from polytope3d.contracts import DepthFrame
 from polytope3d.io import list_sequence, load_frame, save_frame
-from polytope3d.pipeline import PipelineConfig, PipelineResult, run_pipeline
+from polytope3d.pipeline import PipelineResult
 from polytope3d.polytope import DegenerateGeometry
 from polytope3d.reconstruction import depth_to_points
 from polytope3d.safety import SafetyReport
@@ -41,60 +41,30 @@ from . import config, obstacles
 from .depth import ALGORITHMS as DEPTH_ALGOS
 from .depth import tune
 from .depth.cli import colorize as colorize_disp
+from .obstacles import ObstacleStage
 from .receiver import Receiver, link_report
 from .rectify import DEFAULT_CALIB, Rectification, Rectifier
 
 
 @dataclass
 class LiveParams:
+    """Cockpit settings outside the obstacle stage, which is an ObstacleStage."""
+
     depth_algo: str = config.DEPTH_ALGO
     wls: bool = config.WLS
-    algo: str = config.OBSTACLE_ALGO
-    cluster_method: str = "euclidean"
-    min_range: float = 0.3
-    max_range: float = config.OBSTACLE_MAX_RANGE
-    voxel_size: float = 0.03
-    eps: float = 0.08
-    min_points: int = 10
-    outlier_k: int = 16
-    outlier_std_ratio: float = 2.0
-    range_normalized: bool = True
-    remove_floor: bool = config.OBSTACLE_FLOOR
-    floor_threshold: float = 0.02
-    floor_threshold_per_z2: float = 0.01
-    floor_max_tilt_deg: float = 30.0
-    edge_px: float = config.OBSTACLE_EDGE_PX
-    stride: int = config.OBSTACLE_STRIDE
-    margin: float = config.OBSTACLE_MARGIN
-    disp_err: float = config.OBSTACLE_DISP_ERR
-    max_margin: float = config.OBSTACLE_MAX_MARGIN
-    too_close: float = config.OBSTACLE_TOO_CLOSE
-    body_radius: float = config.OBSTACLE_BODY_RADIUS
     tracker_confirm: str = config.OBSTACLE_CONFIRM
     tracker_hold: int = config.OBSTACLE_HOLD
 
-    def to_pipeline_config(self) -> PipelineConfig:
-        max_r = max(0.2, float(self.max_range))
-        min_r = max(0.05, min(float(self.min_range), max_r - 0.1))
-        algo = self.algo if self.algo in ALL_ALGORITHMS else ALL_ALGORITHMS[0]
-        cm = self.cluster_method if self.cluster_method in ("euclidean", "dbscan") else "euclidean"
-        return PipelineConfig(
-            min_range=min_r,
-            max_range=max_r,
-            voxel_size=max(0.0, float(self.voxel_size)),
-            outlier_k=max(1, int(self.outlier_k)),
-            outlier_std_ratio=max(0.1, float(self.outlier_std_ratio)),
-            outlier_range_normalized=bool(self.range_normalized),
-            remove_floor=bool(self.remove_floor),
-            floor_threshold=max(0.001, float(self.floor_threshold)),
-            floor_threshold_per_z2=max(0.0, float(self.floor_threshold_per_z2)),
-            floor_max_tilt_deg=float(np.clip(self.floor_max_tilt_deg, 1.0, 89.0)),
-            cluster_method=cm,
-            eps=max(0.005, float(self.eps)),
-            min_points=max(1, int(self.min_points)),
-            algorithms=(algo,),
-            margin=0.0,
-        )
+
+def _coerce(cur, val):
+    """val as the type of the current value cur (bool, int, float or str)."""
+    if isinstance(cur, bool):
+        return bool(val)
+    if isinstance(cur, int):
+        return round(float(val))
+    if isinstance(cur, float):
+        return float(val)
+    return str(val)
 
 
 def _colorize_depth(depth: np.ndarray, max_range: float) -> np.ndarray:
@@ -147,6 +117,7 @@ class CockpitEngine:
         *,
         mode: str,
         params: LiveParams,
+        stage: ObstacleStage,
         scene_name: str = "stress",
         seed: int = 1,
         recording_dir: Path | None = None,
@@ -157,6 +128,7 @@ class CockpitEngine:
     ):
         self.mode = mode
         self.params = params
+        self.stage = stage
         self.scene_name = scene_name
         self.seed = seed
         self.recording_dir = recording_dir
@@ -251,7 +223,7 @@ class CockpitEngine:
         with self._lock:
             return {
                 "mode": self.mode,
-                "params": asdict(self.params),
+                "params": self._params_payload(),
                 "algos": list(ALL_ALGORITHMS),
                 "depth_algos": list(DEPTH_ALGOS),
                 "depth_controls": _depth_controls_meta(),
@@ -261,25 +233,22 @@ class CockpitEngine:
                 "n_frames": self._n_frames,
             }
 
+    def _params_payload(self) -> dict:
+        return {**self.stage.settings(), **asdict(self.params)}
+
     def update_params(self, updates: dict) -> dict:
+        """Apply changed settings. Obstacle-stage settings go through ObstacleStage's own
+        validation; a combination it rejects is not applied and comes back as `error`."""
         depth_changed = False
+        error = None
         with self._lock:
             ds = updates.get("depth_setting")
             if isinstance(ds, dict):
                 algo = str(ds.get("algo", self.params.depth_algo))
                 key = str(ds.get("key", ""))
                 if algo in self.depth_settings and key in self.depth_settings[algo]:
-                    cur = self.depth_settings[algo][key]
-                    val = ds.get("value")
                     try:
-                        if isinstance(cur, bool):
-                            val = bool(val)
-                        elif isinstance(cur, int):
-                            val = int(round(float(val)))
-                        elif isinstance(cur, float):
-                            val = float(val)
-                        else:
-                            val = str(val)
+                        val = _coerce(self.depth_settings[algo][key], ds.get("value"))
                         self.depth_settings[algo][key] = val
                         if key == "wls" and algo == self.params.depth_algo:
                             self.params.wls = bool(val)
@@ -287,45 +256,29 @@ class CockpitEngine:
                     except (TypeError, ValueError):
                         pass
 
+            stage_settings = self.stage.settings()
+            stage_updates = {}
             for k, v in updates.items():
-                if k == "depth_setting" or not hasattr(self.params, k):
-                    continue
-                cur = getattr(self.params, k)
                 try:
-                    if isinstance(cur, bool):
-                        setattr(self.params, k, bool(v))
-                    elif isinstance(cur, int):
-                        setattr(self.params, k, int(round(float(v))))
-                    elif isinstance(cur, float):
-                        setattr(self.params, k, float(v))
-                    else:
-                        setattr(self.params, k, str(v))
-                    if k == "depth_algo":
-                        depth_changed = True
+                    if k in stage_settings:
+                        stage_updates[k] = _coerce(stage_settings[k], v)
+                    elif k != "depth_setting" and hasattr(self.params, k):
+                        setattr(self.params, k, _coerce(getattr(self.params, k), v))
+                        depth_changed |= k == "depth_algo"
                 except (TypeError, ValueError):
                     continue
-
-            self.params.stride = max(1, int(self.params.stride))
-            self.params.max_range = max(0.3, float(self.params.max_range))
-            self.params.min_range = max(
-                0.05, min(float(self.params.min_range), self.params.max_range - 0.1)
-            )
-            self.params.voxel_size = max(0.0, float(self.params.voxel_size))
-            self.params.eps = max(0.005, float(self.params.eps))
-            self.params.min_points = max(1, int(self.params.min_points))
-            self.params.outlier_k = max(1, int(self.params.outlier_k))
-            self.params.outlier_std_ratio = max(0.1, float(self.params.outlier_std_ratio))
-            self.params.edge_px = max(0.0, float(self.params.edge_px))
-            self.params.margin = max(0.0, float(self.params.margin))
-            self.params.disp_err = max(0.0, float(self.params.disp_err))
-            self.params.max_margin = max(self.params.margin, float(self.params.max_margin))
-            self.params.too_close = max(0.0, float(self.params.too_close))
-            self.params.body_radius = max(0.0, float(self.params.body_radius))
-            self.params.tracker_hold = max(0, int(self.params.tracker_hold))
+            self.params.tracker_hold = max(0, self.params.tracker_hold)
+            if stage_updates:
+                try:
+                    self.stage = replace(self.stage, **stage_updates)
+                except ValueError as exc:
+                    error = str(exc)
+                    self._link_logs.append(f"[{time.strftime('%H:%M:%S')}] not applied: {exc}")
 
             out = {
-                "params": asdict(self.params),
+                "params": self._params_payload(),
                 "depth_settings": {k: dict(v) for k, v in self.depth_settings.items()},
+                "error": error,
             }
         if depth_changed:
             self._depth_dirty.set()
@@ -359,23 +312,22 @@ class CockpitEngine:
                 self._depth_dirty.set()
                 self._dirty.set()
             elif name == "print":
-                p = replace(self.params)
-                ds = dict(self.depth_settings[p.depth_algo])
+                p, st = self.params, self.stage
                 print("\n--- Tuned PipelineConfig ---")
-                print(p.to_pipeline_config())
+                print(st.pipeline())
                 print("\n--- Paste into .env ---")
-                for line in tune.env_lines(p.depth_algo, ds):
+                for line in tune.env_lines(p.depth_algo, self.depth_settings[p.depth_algo]):
                     print(line)
-                print(f"GCS_OBSTACLE_ALGO={p.algo}")
-                print(f"GCS_OBSTACLE_MAX_RANGE={p.max_range:.2f}")
-                print(f"GCS_OBSTACLE_FLOOR={'true' if p.remove_floor else 'false'}")
-                print(f"GCS_OBSTACLE_EDGE_PX={p.edge_px:.1f}")
-                print(f"GCS_OBSTACLE_STRIDE={p.stride}")
-                print(f"GCS_OBSTACLE_MARGIN={p.margin:.3f}")
-                print(f"GCS_OBSTACLE_DISP_ERR={p.disp_err:.2f}")
-                print(f"GCS_OBSTACLE_MAX_MARGIN={p.max_margin:.2f}")
-                print(f"GCS_OBSTACLE_TOO_CLOSE={p.too_close:.2f}")
-                print(f"GCS_OBSTACLE_BODY_RADIUS={p.body_radius:.2f}")
+                print(f"GCS_OBSTACLE_ALGO={st.algo}")
+                print(f"GCS_OBSTACLE_MAX_RANGE={st.max_range:.2f}")
+                print(f"GCS_OBSTACLE_FLOOR={'true' if st.floor else 'false'}")
+                print(f"GCS_OBSTACLE_EDGE_PX={st.edge_px:.1f}")
+                print(f"GCS_OBSTACLE_STRIDE={st.stride}")
+                print(f"GCS_OBSTACLE_MARGIN={st.margin:.3f}")
+                print(f"GCS_OBSTACLE_DISP_ERR={st.disp_err:.2f}")
+                print(f"GCS_OBSTACLE_MAX_MARGIN={st.max_margin:.2f}")
+                print(f"GCS_OBSTACLE_TOO_CLOSE={st.too_close:.2f}")
+                print(f"GCS_OBSTACLE_BODY_RADIUS={st.body_radius:.2f}")
                 print(f"GCS_OBSTACLE_CONFIRM={p.tracker_confirm}")
                 print(f"GCS_OBSTACLE_HOLD={p.tracker_hold}\n")
             self.state_payload["paused"] = self._paused
@@ -389,13 +341,13 @@ class CockpitEngine:
     def _get_matcher(self, algo: str, ds: dict):
         return tune.build_matcher(algo, ds, self._matcher_cache)
 
-    def _get_tracker(self, p: LiveParams):
-        key = (p.tracker_confirm, p.tracker_hold, p.disp_err)
+    def _get_tracker(self, p: LiveParams, disp_err: float):
+        key = (p.tracker_confirm, p.tracker_hold, disp_err)
         if key != self._tracker_key:
             self._tracker_key = key
             try:
                 t = obstacles.ObstacleTracker(
-                    p.tracker_confirm, p.tracker_hold, config.OBSTACLE_GATE, p.disp_err
+                    p.tracker_confirm, p.tracker_hold, config.OBSTACLE_GATE, disp_err
                 )
                 self._tracker = t if t.active else None
             except ValueError as exc:
@@ -403,46 +355,32 @@ class CockpitEngine:
                 self._tracker = None
         return self._tracker
 
+    def _snapshot(self, track: bool = False) -> tuple[LiveParams, ObstacleStage]:
+        """Copies of the current settings and obstacle stage for one run; with track, the
+        stage carries the (persistent) tracker, else none."""
+        with self._lock:
+            p, stage = replace(self.params), self.stage
+        tracker = self._get_tracker(p, stage.disp_err) if track else None
+        return p, replace(stage, tracker=tracker)
+
     def _process(
         self,
-        frame: DepthFrame,
         p: LiveParams,
+        stage: ObstacleStage,
+        result: PipelineResult,
+        report: SafetyReport | None,
         left_gray: np.ndarray | None = None,
         right_gray: np.ndarray | None = None,
         disp: np.ndarray | None = None,
         rect: Rectification | None = None,
         num_disp: int = config.NUM_DISPARITIES,
-        use_tracker: bool = False,
     ):
-        cfg = p.to_pipeline_config()
-        result = run_pipeline(frame, cfg)
-        if rect is not None:
-            result = obstacles.inflate(
-                result, rect, p.margin, p.disp_err, max(p.margin, p.max_margin)
-            )
-            if use_tracker:
-                tracker = self._get_tracker(p)
-                if tracker is not None:
-                    result = tracker.update(result, rect)
-        elif p.margin > 0:
-            obs_inf = [
-                replace(
-                    o,
-                    polytopes={
-                        k: [poly.inflated(p.margin) for poly in parts]
-                        for k, parts in o.polytopes.items()
-                    },
-                )
-                for o in result.obstacles
-            ]
-            result = replace(result, obstacles=obs_inf)
-
-        report = obstacles.check_safety(result, p.algo, p.too_close, p.body_radius)
-
+        """Render one obstacle-stage result (stage.run / run_frame) into the panels."""
+        frame = stage.last_frame
         depth_bgr = (
             colorize_disp(disp, num_disp)
             if disp is not None
-            else _colorize_depth(frame.depth, p.max_range)
+            else _colorize_depth(frame.depth, stage.max_range)
         )
         if left_gray is not None and rect is not None:
             cam_bgr = cv.cvtColor(left_gray, cv.COLOR_GRAY2BGR)
@@ -456,16 +394,16 @@ class CockpitEngine:
             draw_k = frame.intrinsics
             raw_bgr = _placeholder_bgr("Raw L|R available in live / --images mode", 640, 240)
 
-        obstacles.draw(cam_bgr, result, draw_k, p.algo, report, p.max_range)
+        obstacles.draw(cam_bgr, result, draw_k, stage.algo, report, stage.max_range)
         top_bgr = obstacles.top_down(
-            result, report, p.algo, draw_k, p.max_range, 360, p.too_close
+            result, report, stage.algo, draw_k, stage.max_range, 360, stage.too_close
         )
 
-        scene3d = self._pack_3d(frame, result, report, p)
+        scene3d = self._pack_3d(frame, result, report, stage)
         ms = obstacles.total_ms(result)
         idx_txt = f" [{self._frame_idx + 1}/{self._n_frames}]" if self.mode == "recording" else ""
         status = (
-            f"{self.mode}{idx_txt} | {p.depth_algo} -> {p.algo} | "
+            f"{self.mode}{idx_txt} | {p.depth_algo} -> {stage.algo} | "
             f"{len(result.obstacles)} obs | {ms:.0f} ms"
         )
         if report and report.too_close:
@@ -502,10 +440,14 @@ class CockpitEngine:
             }
 
     def _pack_3d(
-        self, frame: DepthFrame, result: PipelineResult, report: SafetyReport | None, p: LiveParams
+        self,
+        frame: DepthFrame,
+        result: PipelineResult,
+        report: SafetyReport | None,
+        stage: ObstacleStage,
     ) -> dict:
         pts_out = []
-        bg = depth_to_points(frame, max(0.05, min(p.min_range, p.max_range - 0.1)), p.max_range)
+        bg = depth_to_points(frame, stage.min_range, stage.max_range)
         if len(bg):
             step = max(1, len(bg) // 2500)
             for x, y, z in bg[::step]:
@@ -516,7 +458,7 @@ class CockpitEngine:
         for o in result.obstacles:
             step = max(1, len(o.points) // 600)
             sub = o.points[::step]
-            cols = obstacles.distance_colors(sub[:, 2], p.max_range)
+            cols = obstacles.distance_colors(sub[:, 2], stage.max_range)
             for (x, y, z), (b, g, r) in zip(sub, cols):
                 pts_out.append(
                     [
@@ -532,7 +474,7 @@ class CockpitEngine:
         hit_ids = {(h.obstacle_id, h.part_id) for h in report.hits} if report else set()
         lines_out = []
         for o in result.obstacles:
-            for poly in o.polytopes.get(p.algo, []):
+            for poly in o.polytopes.get(stage.algo, []):
                 try:
                     verts, edges = polytope_wireframe(poly)
                 except (DegenerateGeometry, RuntimeError):
@@ -541,7 +483,9 @@ class CockpitEngine:
                 if is_hit:
                     rgb = [255, 40, 40]
                 else:
-                    b, g, r = obstacles.distance_color(obstacles.part_distance(poly, o), p.max_range)
+                    b, g, r = obstacles.distance_color(
+                        obstacles.part_distance(poly, o), stage.max_range
+                    )
                     rgb = [int(r), int(g), int(b)]
                 vlist = [
                     [round(float(v[0]), 3), round(float(v[1]), 3), round(float(v[2]), 3)]
@@ -571,10 +515,9 @@ class CockpitEngine:
             while not self._stop.is_set():
                 if self._dirty.wait(timeout=0.1):
                     self._dirty.clear()
-                    with self._lock:
-                        p = replace(self.params)
+                    p, stage = self._snapshot()
                     try:
-                        self._process(self._last_frame, p)
+                        self._process(p, stage, *stage.run_frame(self._last_frame))
                     except Exception as exc:
                         self._set_error(exc, "scene")
         elif self.mode == "recording":
@@ -585,11 +528,12 @@ class CockpitEngine:
             self._n_frames = len(self._offline_frames)
             while not self._stop.is_set():
                 with self._lock:
-                    paused, idx, p = self._paused, self._frame_idx, replace(self.params)
+                    paused, idx = self._paused, self._frame_idx
                 if self._dirty.is_set():
                     self._dirty.clear()
+                    p, stage = self._snapshot()
                     try:
-                        self._process(self._offline_frames[idx], p)
+                        self._process(p, stage, *stage.run_frame(self._offline_frames[idx]))
                     except Exception as exc:
                         self._set_error(exc, "recording")
                 elif not paused and self._n_frames > 1:
@@ -608,16 +552,15 @@ class CockpitEngine:
             while not self._stop.is_set():
                 if self._dirty.wait(timeout=0.1):
                     self._dirty.clear()
+                    p, stage = self._snapshot()
                     with self._lock:
-                        p = replace(self.params)
                         ds = dict(self.depth_settings[p.depth_algo])
                     try:
                         matcher = self._get_matcher(p.depth_algo, ds)
                         disp = matcher.compute(left, right)
-                        frame = obstacles.to_depth_frame(
-                            disp, rect, edge_px=p.edge_px, stride=p.stride
-                        )
-                        self._process(frame, p, left, right, disp, rect, matcher.num_disparities)
+                        result, report = stage.run(disp, rect)
+                        num_disp = matcher.num_disparities
+                        self._process(p, stage, result, report, left, right, disp, rect, num_disp)
                     except Exception as exc:
                         self._set_error(exc, "images")
         else:  # live UDP stream
@@ -649,7 +592,9 @@ class CockpitEngine:
                         with self._lock:
                             paused = self._paused
                             rec_on, rec_dir = self._recording, self._record_dir
-                            p = replace(self.params)
+                        ## the tracker follows the stream, so re-runs on a paused pair skip it
+                        p, stage = self._snapshot(track=not paused)
+                        with self._lock:
                             ds = dict(self.depth_settings[p.depth_algo])
                         matcher = self._get_matcher(p.depth_algo, ds)
                         if paused:
@@ -665,15 +610,12 @@ class CockpitEngine:
                                     self._last_disp = matcher.compute(
                                         self._last_left, self._last_right, self._last_missing
                                     )
-                                frame = obstacles.to_depth_frame(
-                                    self._last_disp,
-                                    self._last_rect,
-                                    edge_px=p.edge_px,
-                                    stride=p.stride,
-                                )
+                                result, report = stage.run(self._last_disp, self._last_rect)
                                 self._process(
-                                    frame,
                                     p,
+                                    stage,
+                                    result,
+                                    report,
                                     self._last_left,
                                     self._last_right,
                                     self._last_disp,
@@ -699,17 +641,10 @@ class CockpitEngine:
                                 disp, r, pair.frame_id, pair.left.t_capture_us, edge_px=0.0, stride=1
                             )
                             save_frame(rec_dir / f"{pair.frame_id:06d}.npz", rec_frame)
-                        frame = obstacles.to_depth_frame(
-                            disp,
-                            r,
-                            pair.frame_id,
-                            pair.left.t_capture_us,
-                            edge_px=p.edge_px,
-                            stride=p.stride,
-                        )
                         self._dirty.clear()
+                        result, report = stage.run(disp, r, pair.frame_id, pair.left.t_capture_us)
                         self._process(
-                            frame, p, left, right, disp, r, matcher.num_disparities, use_tracker=True
+                            p, stage, result, report, left, right, disp, r, matcher.num_disparities
                         )
                     except Exception as exc:
                         self._set_error(exc, "frame")
@@ -1114,6 +1049,7 @@ async function setParam(key, val) {
   const res = await postJSON("/api/params", { [key]: val });
   if (meta && res.params) meta.params = res.params;
   if (meta && res.depth_settings) meta.depth_settings = res.depth_settings;
+  if (res.error) document.getElementById("status").textContent = "Not applied: " + res.error;
 }
 
 async function setDepthSetting(algo, key, val) {
@@ -1309,7 +1245,7 @@ async function init() {
   addSlider(polyBox, "Min cluster points", "min_points", 3, 60, 1, p.min_points);
 
   const floorBox = document.getElementById("floor-sliders");
-  addCheck(floorBox, "Remove floor (RANSAC)", "remove_floor", p.remove_floor);
+  addCheck(floorBox, "Remove floor (RANSAC)", "floor", p.floor);
   addSlider(floorBox, "Floor threshold (m)", "floor_threshold", 0.005, 0.10, 0.005, p.floor_threshold);
   addSlider(floorBox, "Floor thresh / Z²", "floor_threshold_per_z2", 0.0, 0.05, 0.002, p.floor_threshold_per_z2);
   addSlider(floorBox, "Max floor tilt (deg)", "floor_max_tilt_deg", 5, 60, 5, p.floor_max_tilt_deg);
