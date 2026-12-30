@@ -1,4 +1,4 @@
-"""Point-cloud cleanup: depth-edge filter, workspace crop, voxel downsampling, outlier removal, floor removal."""
+"""Point-cloud cleanup: depth-edge filter, workspace crop, voxel downsampling, outlier removal, floor/ceiling removal."""
 
 from dataclasses import replace
 
@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from polytope3d.contracts import DepthFrame, Plane
+from polytope3d.polytope import Polytope
 
 
 def filter_depth_edges(frame: DepthFrame, max_jump_m: float = 0.08) -> DepthFrame:
@@ -19,12 +20,10 @@ def filter_depth_edges(frame: DepthFrame, max_jump_m: float = 0.08) -> DepthFram
     d = frame.depth.astype(np.float32, copy=True)
     valid = np.isfinite(d) & (d > 0)
     edge = np.zeros(d.shape, dtype=bool)
-    # Horizontal neighbours
     h_both = valid[:, :-1] & valid[:, 1:]
     h_jump = h_both & (np.abs(d[:, :-1] - d[:, 1:]) > max_jump_m)
     edge[:, :-1] |= h_jump
     edge[:, 1:] |= h_jump
-    # Vertical neighbours
     v_both = valid[:-1, :] & valid[1:, :]
     v_jump = v_both & (np.abs(d[:-1, :] - d[1:, :]) > max_jump_m)
     edge[:-1, :] |= v_jump
@@ -72,14 +71,7 @@ def voxel_downsample(points, voxel_size, min_points=1):
 
 
 def remove_statistical_outliers(points, k=16, std_ratio=2.0, range_normalized=False):
-    """Drop points whose mean distance to their k nearest neighbours is unusually large.
-
-    A point is removed if that mean distance exceeds (global mean + std_ratio * global std).
-    With range_normalized, each mean distance is divided by the point's distance from the
-    camera (the origin) first. Use it for depth-camera clouds: a pixel's footprint, and so
-    the normal spacing between neighbours, grows with range, and without it far points are
-    removed as outliers while near outliers survive.
-    """
+    """Drop points whose mean distance to their k nearest neighbours is unusually large."""
     if k < 1 or std_ratio <= 0:
         raise ValueError("k must be >= 1 and std_ratio > 0")
     if len(points) <= k:
@@ -116,7 +108,7 @@ def fit_floor_plane(
     up=(0.0, -1.0, 0.0),
     seed=0,
 ):
-    """Fit the floor with RANSAC, then refine with least squares on its inliers."""
+    """Fit a plane with RANSAC whose normal is within max_tilt_deg of `up`, refined by least squares."""
     if points.ndim != 2 or points.shape[1] != 3:
         raise ValueError("points must be (N, 3)")
     if len(points) < 3:
@@ -151,3 +143,35 @@ def split_by_plane(points, plane, threshold=0.02, threshold_per_z2=0.0):
     dist = plane.signed_distance(points.astype(np.float64))
     tol = _tolerance(points, threshold, threshold_per_z2)
     return points[dist > tol], points[np.abs(dist) <= tol], points[dist < -tol]
+
+
+def plane_slab_polytope(
+    plane: Plane, inliers: np.ndarray, obstacle_id: int, thickness: float = 0.02
+) -> Polytope:
+    """Build a thin 6-plane box polytope aligned to `plane`, bounded to the sensed `inliers`."""
+    n = np.asarray(plane.normal, dtype=np.float64)
+    n = n / np.linalg.norm(n)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+    u = np.cross(n, ref)
+    u /= np.linalg.norm(u)
+    v = np.cross(n, u)
+
+    pts = inliers.astype(np.float64)
+    pu = pts @ u
+    pv = pts @ v
+    n_mid = -float(plane.d)
+    half = max(thickness * 0.5, 0.005)
+
+    A = np.vstack([n, -n, u, -u, v, -v])
+    b = np.array(
+        [
+            n_mid + half,
+            -(n_mid - half),
+            float(pu.max()),
+            -float(pu.min()),
+            float(pv.max()),
+            -float(pv.min()),
+        ],
+        dtype=np.float64,
+    )
+    return Polytope(A=A, b=b, method="plane_slab", obstacle_id=obstacle_id, part_id=0)

@@ -1245,6 +1245,7 @@ async function init() {
 
   const floorBox = document.getElementById("floor-sliders");
   addCheck(floorBox, "Remove floor (RANSAC)", "floor", p.floor);
+  addCheck(floorBox, "Include floor/ceiling slab", "include_plane_slabs", p.include_plane_slabs ?? false);
   addSlider(floorBox, "Floor threshold (m)", "floor_threshold", 0.005, 0.10, 0.005, p.floor_threshold);
   addSlider(floorBox, "Floor thresh / Z²", "floor_threshold_per_z2", 0.0, 0.05, 0.002, p.floor_threshold_per_z2);
   addSlider(floorBox, "Max floor tilt (deg)", "floor_max_tilt_deg", 5, 60, 5, p.floor_max_tilt_deg);

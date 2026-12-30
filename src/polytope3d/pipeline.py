@@ -1,4 +1,4 @@
-"""End-to-end pipeline: DepthFrame -> edge filter -> floor -> downsample -> outliers -> clusters -> polytopes."""
+"""End-to-end pipeline: DepthFrame -> edge filter -> floor/ceiling -> downsample -> outliers -> clusters -> polytopes."""
 
 import time
 from contextlib import contextmanager
@@ -19,6 +19,7 @@ from polytope3d.polytope import DegenerateGeometry
 from polytope3d.preprocessing import (
     filter_depth_edges,
     fit_floor_plane,
+    plane_slab_polytope,
     remove_statistical_outliers,
     split_by_plane,
     voxel_downsample,
@@ -48,6 +49,7 @@ class PipelineConfig:
     outlier_std_ratio: float = 2.0
     outlier_range_normalized: bool = False
     remove_floor: bool = True
+    include_plane_slabs: bool = False
     floor_threshold: float = 0.02
     floor_threshold_per_z2: float = 0.0
     cluster_method: str = "euclidean"
@@ -118,6 +120,7 @@ def run_pipeline(frame, config=None):
     """Run every stage on one DepthFrame."""
     config = config or PipelineConfig()
     timings, counts, warnings = {}, {}, []
+    plane_slabs = []
 
     with _timed(timings, "reconstruct"):
         if config.depth_edge_m > 0:
@@ -140,14 +143,37 @@ def run_pipeline(frame, config=None):
                     max_tilt_deg=config.floor_max_tilt_deg,
                     up=config.floor_up,
                 )
-                above = split_by_plane(
+                above, on_floor, _ = split_by_plane(
                     points, floor, config.floor_threshold, config.floor_threshold_per_z2
-                )[0]
+                )
+                if config.include_plane_slabs and len(on_floor) >= 50:
+                    plane_slabs.append((floor, on_floor))
             except ValueError as exc:
                 floor, above = None, points
                 warnings.append(
                     f"no floor plane ({exc}); all points treated as obstacle candidates"
                 )
+
+            # Also detect a sensed ceiling when slab insertion is enabled
+            if config.include_plane_slabs and len(above) >= 50:
+                down = tuple(-v for v in config.floor_up)
+                try:
+                    ceiling = fit_floor_plane(
+                        above,
+                        config.floor_threshold,
+                        config.floor_threshold_per_z2,
+                        max_tilt_deg=config.floor_max_tilt_deg,
+                        up=down,
+                    )
+                    if ceiling.d > 0:  # camera origin is below the ceiling plane
+                        below_ceil, on_ceil, _ = split_by_plane(
+                            above, ceiling, config.floor_threshold, config.floor_threshold_per_z2
+                        )
+                        if len(on_ceil) >= 50:
+                            plane_slabs.append((ceiling, on_ceil))
+                            above = below_ceil
+                except ValueError:
+                    pass
     counts["above_floor"] = len(above)
 
     with _timed(timings, "downsample"):
@@ -196,4 +222,14 @@ def run_pipeline(frame, config=None):
                 except DegenerateGeometry as exc:
                     failures[name] = str(exc)
         obstacles.append(Obstacle(id=k, points=cluster, polytopes=fits, failures=failures))
+
+    # Append sensed floor / ceiling thin slab polytopes
+    for plane, inliers in plane_slabs:
+        oid = len(obstacles)
+        slab = plane_slab_polytope(plane, inliers, obstacle_id=oid)
+        if config.margin > 0:
+            slab = slab.inflated(config.margin)
+        fits = {name: [slab] for name in config.algorithms}
+        obstacles.append(Obstacle(id=oid, points=inliers, polytopes=fits, failures={}))
+
     return PipelineResult(floor, obstacles, timings, counts, warnings)
