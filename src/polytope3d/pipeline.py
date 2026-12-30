@@ -6,9 +6,13 @@ from dataclasses import dataclass
 
 from polytope3d.algos import ALGORITHMS, MULTI_ALGORITHMS
 from polytope3d.clustering import (
+    CLUSTER_METHODS,
+    adaptive_dbscan_labels,
     cluster_indices,
     dbscan_labels,
+    depth_cc_labels,
     euclidean_labels,
+    hdbscan_labels,
     propagate_labels,
 )
 from polytope3d.polytope import DegenerateGeometry
@@ -22,6 +26,13 @@ from polytope3d.preprocessing import (
 from polytope3d.reconstruction import depth_to_points
 
 DEFAULT_ALGORITHMS = ("aabb", "obb", "kdop14", "kdop26", "hull", "hull_simple")
+
+_POINT_CLUSTER_FNS = {
+    "euclidean": euclidean_labels,
+    "dbscan": dbscan_labels,
+    "adaptive_dbscan": adaptive_dbscan_labels,
+    "hdbscan": hdbscan_labels,
+}
 
 
 @dataclass(frozen=True)
@@ -62,8 +73,8 @@ class PipelineConfig:
             raise ValueError(
                 "depth_edge_m >= 0, voxel_size >= 0, min_voxel_points >= 1, eps > 0, min_points >= 1 and margin >= 0 required"
             )
-        if self.cluster_method not in ("euclidean", "dbscan"):
-            raise ValueError("cluster_method must be 'euclidean' or 'dbscan'")
+        if self.cluster_method not in CLUSTER_METHODS:
+            raise ValueError(f"cluster_method must be one of {CLUSTER_METHODS}")
         unknown = set(self.algorithms) - set(ALGORITHMS) - set(MULTI_ALGORITHMS)
         if unknown:
             raise ValueError(f"unknown algorithms: {sorted(unknown)}")
@@ -154,8 +165,18 @@ def run_pipeline(frame, config=None):
     counts["after_outliers"] = len(coarse)
 
     with _timed(timings, "cluster"):
-        label_fn = euclidean_labels if config.cluster_method == "euclidean" else dbscan_labels
-        coarse_labels = label_fn(coarse, config.eps, config.min_points)
+        if config.cluster_method == "depth_cc":
+            coarse_labels = depth_cc_labels(
+                frame,
+                coarse,
+                config.min_range,
+                config.max_range,
+                eps=config.eps,
+                min_points=config.min_points,
+            )
+        else:
+            label_fn = _POINT_CLUSTER_FNS[config.cluster_method]
+            coarse_labels = label_fn(coarse, config.eps, config.min_points)
         prop_r = max(config.voxel_size, 0.01) if config.voxel_size > 0 else config.eps
         labels = propagate_labels(coarse, coarse_labels, above, prop_r)
     clusters = cluster_indices(labels)

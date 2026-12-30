@@ -982,6 +982,9 @@ _HTML = r"""<!doctype html>
         <select id="sel-cluster">
           <option value="euclidean">euclidean</option>
           <option value="dbscan">dbscan</option>
+          <option value="adaptive_dbscan">adaptive_dbscan</option>
+          <option value="hdbscan">hdbscan</option>
+          <option value="depth_cc">depth_cc (2.5D grid)</option>
         </select>
       </div>
       <div id="poly-sliders"></div>
