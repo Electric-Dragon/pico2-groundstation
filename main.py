@@ -42,10 +42,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=config.PORT)
     parser.add_argument("--record", type=Path, default=None, help="start recording .npz to DIR")
     parser.add_argument("--seed", type=int, default=1, help="synthetic scene noise seed")
+    parser.add_argument(
+        "--drone-dest",
+        default=None,
+        help="UDP destination HOST:PORT to stream binary polytope packets (e.g. 192.168.4.1:5006)",
+    )    
     args = parser.parse_args(raw)
 
     from modules.obstacles import ObstacleStage
     from modules.ui import LiveParams, run_ui
+
+    drone_dest = None
+    if args.drone_dest:
+        h, p = args.drone_dest.rsplit(":", 1)
+        drone_dest = (h, int(p))
+
 
     mode = (
         "scene"
@@ -77,6 +88,7 @@ def main(argv: list[str] | None = None) -> None:
         calib_path=args.calib,
         port=args.port,
         record_dir=args.record,
+        drone_dest=drone_dest,
     )
 
 

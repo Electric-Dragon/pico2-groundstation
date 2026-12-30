@@ -384,7 +384,7 @@ class ObstacleStage:
             outlier_std_ratio=self.outlier_std_ratio,
             outlier_range_normalized=self.range_normalized,
             remove_floor=self.floor,
-            include_plane_slabs=self.include_plane_slabs
+            include_plane_slabs=self.include_plane_slabs,
             floor_threshold=self.floor_threshold,
             floor_threshold_per_z2=self.floor_threshold_per_z2,
             floor_max_tilt_deg=self.floor_max_tilt_deg,

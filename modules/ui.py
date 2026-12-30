@@ -36,6 +36,8 @@ from polytope3d.reconstruction import depth_to_points
 from polytope3d.safety import SafetyReport
 from polytope3d.scenes import get_scene
 from polytope3d.viewer import polytope_wireframe
+from polytope3d.wire import encode_packet
+
 
 from . import config, obstacles
 from .depth import ALGORITHMS as DEPTH_ALGOS
@@ -44,6 +46,8 @@ from .depth.cli import colorize as colorize_disp
 from .obstacles import ObstacleStage
 from .receiver import Receiver, link_report
 from .rectify import DEFAULT_CALIB, Rectification, Rectifier
+from .tx import PolytopeSender
+
 
 
 @dataclass
@@ -125,6 +129,7 @@ class CockpitEngine:
         calib_path: Path = DEFAULT_CALIB,
         port: int = config.PORT,
         record_dir: Path | None = None,
+        drone_dest: tuple[str, int] | None = None,
     ):
         self.mode = mode
         self.params = params
@@ -135,6 +140,9 @@ class CockpitEngine:
         self.images = images
         self.calib_path = calib_path
         self.port = port
+        self._tx = PolytopeSender(*drone_dest) if drone_dest is not None else None
+        self._latest_polytopes: dict = {"frame_id": 0, "too_close": False, "packet_bytes": 0, "polytopes": []}
+        
 
         self.depth_settings: dict[str, dict] = tune.default_settings()
         if params.depth_algo in self.depth_settings:
@@ -200,6 +208,8 @@ class CockpitEngine:
     def stop(self):
         self._stop.set()
         self._dirty.set()
+        if self._tx is not None:
+            self._tx.close()
 
     def _set_error(self, exc: Exception, where: str = ""):
         traceback.print_exc()
@@ -396,6 +406,34 @@ class CockpitEngine:
         )
 
         scene3d = self._pack_3d(frame, result, report, stage)
+        polys = [poly for o in result.obstacles for poly in o.polytopes.get(stage.algo, [])]
+        too_close_flag = bool(report and report.too_close)
+        pkt = encode_packet(
+            polys,
+            frame_id=int(getattr(frame, "frame_id", 0)),
+            t_capture_us=int(round(getattr(frame, "timestamp", 0.0) * 1e6)),
+            too_close=too_close_flag,
+        )
+        if self._tx is not None:
+            self._tx.send(pkt)
+        raw_polys = {
+            "frame_id": int(getattr(frame, "frame_id", 0)),
+            "algo": stage.algo,
+            "too_close": too_close_flag,
+            "packet_bytes": len(pkt),
+            "tx_sent": self._tx.sent if self._tx is not None else 0,
+            "polytopes": [
+                {
+                    "obstacle_id": int(poly.obstacle_id),
+                    "part_id": int(poly.part_id),
+                    "method": poly.method,
+                    "margin_m": round(float(poly.margin), 4),
+                    "A": np.round(poly.A, 5).tolist(),
+                    "b": np.round(poly.b, 5).tolist(),
+                }
+                for poly in polys
+            ],
+        }
         ms = obstacles.total_ms(result)
         idx_txt = f" [{self._frame_idx + 1}/{self._n_frames}]" if self.mode == "recording" else ""
         status = (
@@ -434,6 +472,8 @@ class CockpitEngine:
                 "n_frames": self._n_frames,
                 "scene3d": scene3d,
             }
+            self._latest_polytopes = raw_polys
+
 
     def _pack_3d(
         self,
@@ -1424,6 +1464,10 @@ def run_ui(host: str = "127.0.0.1", http_port: int = 8080, open_browser: bool = 
                 self._send(
                     HTTPStatus.OK, "application/json", json.dumps(engine.get_logs()).encode()
                 )
+            elif path == "/api/polytopes":
+                with engine._lock:
+                    payload = json.dumps(engine._latest_polytopes).encode()
+                self._send(HTTPStatus.OK, "application/json", payload)
             elif path.startswith("/img/"):
                 key = path[5:]
                 with engine._lock:
